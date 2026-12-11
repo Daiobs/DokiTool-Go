@@ -60,6 +60,7 @@ type Handler struct {
 	observers                []RuntimeConfigObserver
 	stats                    *Stats
 	patrolPath               atomic.Pointer[string]
+	feedbackStore            atomic.Pointer[FeedbackStore]
 	strictContractValidation atomic.Bool
 	panicLogf                func(string, ...any)
 }
@@ -905,6 +906,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case patrolRoute:
 		h.servePatrol(w, r)
+		return
+	case feedbackSubmitRoute:
+		h.serveFeedbackSubmit(w, r)
+		return
+	case feedbackMonitorRoute:
+		if path == feedbackMonitorScreenshotPath {
+			h.serveMonitorFeedbackScreenshot(w, r)
+			return
+		}
+		h.serveMonitorFeedback(w, r)
 		return
 	case telemetry:
 		receiveTBVideoOutcome(w, r, tbvideoLogger)

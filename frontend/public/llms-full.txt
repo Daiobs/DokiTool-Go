@@ -1,23 +1,24 @@
-# DokiTool — Complete Product Capability Reference & Self-Hosted / MCP Guide
+# DokiTool — Complete Product Capability Reference & Authorized Integration Guide
 
 > Deterministic SSOT-generated reference for DokiTool `v0.1.19` (Chinese Home: https://snap.dokitool.com/ | English Home: https://snap.dokitool.com/en/ | Compact Index: https://snap.dokitool.com/llms.txt).
-> Positioning: Product capability factual manual plus self-hosted Go & authorized Agent CLI / Stdio MCP architecture guide.
+> Positioning: Managed hosted product capability manual plus authorized Bearer-token Agent CLI / Stdio MCP integration reference.
 
 ## 1. Hosted Service Usage Boundary & Non-Free-API Notice
 
-- **Interactive Public Site Only**: `https://snap.dokitool.com` is operated strictly as an interactive Web and official Chrome MV3 Extension service protected by per-IP anonymous admission rate limits, bounded concurrency, and anti-abuse guardrails.
+- **Interactive Hosted Site**: `https://snap.dokitool.com` is operated as a managed interactive Web and official Chrome MV3 Extension service protected by per-IP anonymous admission rate limits, bounded concurrency, and anti-abuse guardrails.
 - **Not a Free Keyless Public REST API**: Do NOT target `https://snap.dokitool.com` with unauthenticated third-party scripts, automated crawlers, or bulk scraping jobs.
-- **Authorized & Self-Hosted Automation**: All automated API integrations, Agent CLI commands, and MCP server sessions MUST either point to a **self-hosted DokiTool Go instance** (illustrated throughout this manual with the placeholder origin `https://snap.example.com`) or authenticate with an explicitly issued Bearer key (`Authorization: Bearer <DOKITOOL_API_TOKEN>`, supplied via environment variables only — never in URL query parameters).
-- **OpenAPI Specification Distribution**: The machine-readable OpenAPI 3.1.0 contract (`docs/openapi.json`) and `unified-v1` JSON Schema are distributed alongside the DokiTool project package for self-hosted operators and authorized developers; `/openapi.json` is intentionally not mounted on public static routes.
+- **Authorized Bearer-Token Automation**: All automated API integrations, Agent CLI commands, and MCP server sessions MUST authenticate with an explicitly issued Bearer key (`Authorization: Bearer <DOKITOOL_API_TOKEN>`, supplied via environment variables only — never in URL query parameters). Examples throughout this manual use the placeholder origin `https://snap.example.com`.
+- **OpenAPI Specification Boundary**: The machine-readable OpenAPI 3.1.0 contract (`docs/openapi.json`) and `unified-v1` JSON Schema are maintained for authorized operators and integration partners; `/openapi.json` is intentionally not mounted on public static routes.
 
 ## 2. Architecture, Privacy & Honesty Principles
 
-- **Zero Server Media Proxying (Browser-Direct CDN Downloads)**: The DokiTool backend performs share-link parsing and Unified JSON Contract v1.0 normalization only. Media bytes are fetched directly from upstream platform CDNs by the user's browser or the official Chrome MV3 extension.
+- **Zero Server Media Proxying & Zero Media Storage (Browser-Direct CDN Downloads)**: The DokiTool backend performs share-link parsing and Unified JSON Contract v1.0 normalization only. Media bytes are fetched directly from upstream platform CDNs by the user's browser or the official Chrome MV3 extension, with zero server media storage.
 - **Zero Cookies & No Registration/Login (无 Cookie、免注册、免登录)**: DokiTool never requires account registration or platform login, and never reads, collects, or forwards browser site cookies.
+- **Optional In-App Issue Feedback (30-Day Auto-Purge)**: Voluntary reports submitted via the in-app feedback modal (`POST /api/feedback`) and optional screenshots (JPG/PNG/WebP `<= 5 MB`, EXIF/XMP/ICC metadata stripped automatically, never exposed as public static files) are retained solely for troubleshooting and automatically deleted after 30 days.
 - **Public Content Only & Honest Quality Reporting**: Only publicly accessible share links are supported (private, friends-only, paywalled, DRM-protected, and age-restricted content are rejected honestly). Available variants reflect authentic streams published by upstream platforms with zero fabricated or upscaled resolution claims.
-- **Anti-SSRF & Security Boundaries**: Backend parsers and the `dokitool-agent` CLI enforce public-host validation, secondary DNS verification, and public IP pinning to block loopback, private, link-local, and internal network targets.
+- **Anti-SSRF & Security Boundaries**: Backend parsers and the authorized `dokitool-agent` CLI enforce public-host validation, secondary DNS verification, and public IP pinning to block loopback, private, link-local, and internal network targets.
 - **Web Batch Parsing (`/batch/` & `/en/batch/`)**: Supports up to 8 share links per batch with automatic wrapped-URL healing, canonical deduplication, sequential single-concurrency client pacing (mirroring backend admission pools with cache-hit token refund), per-item status/retry/filtering, one-click link export (URLs / Markdown / aria2 / TXT / JSON), and official Chrome MV3 extension handoff.
-- **Optional Tier-2 Long-Tail Public Sites**: When a self-hosted instance enables `DOKITOOL_YTDLP_GENERIC_ENABLED` and `platform=all` (or omits `platform`), `GET /api/parse` also supports named `yt-dlp` extractors for public third-party media links while keeping blind generic scraping disabled.
+- **Optional Tier-2 Long-Tail Public Sites**: When the service enables `DOKITOOL_YTDLP_GENERIC_ENABLED` and `platform=all` (or omits `platform`), `GET /api/parse` also supports named `yt-dlp` extractors for public third-party media links while keeping blind generic scraping disabled.
 
 ## 3. Canonical Multilingual Web Routes (42 Pre-Rendered Routes)
 
@@ -345,7 +346,7 @@ All entries below are generated directly from `backend/config/platforms.json` an
 ### English FAQ
 
 - **Is DokiTool really free? Do I need to sign up or log in?**
-  Yes, it is completely free with no account registration or login required. We never collect your account credentials or browser cookies—videos, images, and subtitles are saved directly by your browser from the original platform without server storage or media relay. Beware of third-party paid "premium parsing" scams.
+  Yes, it is completely free with no account registration or login required. We never collect your account credentials or browser cookies—videos, images, and subtitles are saved directly by your browser from the original platform with zero server media storage or relay. Only optional reports you voluntarily submit through the in-app "Report an Issue" form (including EXIF-stripped screenshots) are retained for up to 30 days for troubleshooting and auto-deleted afterward. Beware of third-party paid "premium parsing" scams.
 - **Which platforms work directly in the browser vs with the Chrome extension?**
   Public posts from Douyin (including 4K), Xiaohongshu, Kuaishou, Facebook, Pipixia, and photo albums work right in any mobile or desktop browser. For desktop downloads of YouTube 4K60 videos and bilingual subtitles, Bilibili 1080p HD, TikTok, or protected Weibo, Pinterest, and X streams, install our free official Chrome extension.
 - **Why are downloads slow for Chinese platforms when using a proxy/VPN?**
@@ -358,7 +359,7 @@ All entries below are generated directly from `backend/config/platforms.json` an
 ### 中文常见问题
 
 - **解析和下载真的免费吗？需要注册或登录吗？**
-  完全免费，无需注册账号、登录平台或关注任何公众号。解析与下载过程不会收集你的账号信息或浏览器 Cookie，所有视频、图片和字幕均由浏览器直连原平台保存，不经过本站服务器存储或中转。请警惕仿冒本站的付费「高级解析」陷阱。
+  完全免费，无需注册账号、登录平台或关注任何公众号。解析与下载过程不会收集你的账号信息或浏览器 Cookie，所有视频、图片和字幕均由浏览器直连原平台保存，主站解析下载零存储、不中转任何媒体文件；仅当你主动提交「问题反馈」时，反馈文字与自动清除 EXIF 后的可选截图会在服务端短期留存最长 30 天用于排查并到期自动清理。请警惕仿冒本站的付费「高级解析」陷阱。
 - **哪些平台网页直接就能下？什么时候推荐安装 Chrome 扩展？**
   抖音（含 4K 原画）、小红书、快手、Facebook、皮皮虾及各平台原图等公开作品，在手机和电脑浏览器里打开网页就能直接预览保存；如需在电脑端下载 YouTube 4K60 高清视频与双语字幕、B 站 1080P 高清、TikTok 或微博高清视频，推荐安装本站免费的 Chrome 官方扩展解锁完整画质。
 - **解析国内平台视频时下载很慢怎么办？**
@@ -372,18 +373,19 @@ All entries below are generated directly from `backend/config/platforms.json` an
 
 All Unified JSON Contract v1.0 endpoints require `schema_version=1.0`, return `application/json; charset=utf-8` with `Cache-Control: no-store`, and enforce explicit role/rate-limit admission policies.
 
-> **Placeholder Origin Notice**: The examples below use `https://snap.example.com` (representing your self-hosted DokiTool Go instance) with `Authorization: Bearer <DOKITOOL_API_TOKEN>`. Do not run automated scripts without authorization against `https://snap.dokitool.com`.
+> **Placeholder Origin Notice**: The examples below use placeholder origin `https://snap.example.com` with `Authorization: Bearer <DOKITOOL_API_TOKEN>`. Do not run automated scripts without authorization against `https://snap.dokitool.com`.
 
-### Core Endpoints (Self-Hosted & Authorized Usage)
+### Core Endpoints (Hosted & Authorized Usage)
 
 - `GET https://snap.example.com/api/platforms?schema_version=1.0` — List enabled platforms and capability flags.
 - `GET https://snap.example.com/api/parse?schema_version=1.0&url=<encoded_url>` — Parse a share URL or share text into unified media items, variants, attachments (subtitles/audio), and direct CDN sources (optional `platform`, `debug=1`).
 - `GET https://snap.example.com/api/resolve?schema_version=1.0&url=<encoded_url>&item_id=<id>` — Resolve deferred media items on demand (such as Bilibili multi-part episodes).
 - `POST https://snap.example.com/api/youtube/finalize?schema_version=1.0` & `POST https://snap.example.com/api/tiktok/finalize?schema_version=1.0` — Client cooperative finalize endpoints (used by the official Chrome MV3 extension and Bearer-authenticated `dokitool-agent` CLI / MCP).
-- `GET https://snap.example.com/api/stats` & `GET https://snap.example.com/api/monitor/patrol` — Strictly `owner`-role Bearer-authenticated read-only monitoring endpoints backing the `noindex` `/monitor` dashboard.
+- `POST https://snap.example.com/api/feedback?schema_version=1.0` — Interactive Web in-app issue feedback submission (`multipart/form-data`, optional EXIF-stripped JPG/PNG/WebP screenshot `<= 5 MB`, isolated anti-spam budget, 30-day automatic cleanup).
+- `GET https://snap.example.com/api/stats`, `GET https://snap.example.com/api/monitor/patrol`, `GET https://snap.example.com/api/monitor/feedback`, and `GET https://snap.example.com/api/monitor/feedback/screenshot` — Strictly `owner`-role Bearer-authenticated read-only monitoring endpoints backing the `noindex` `/monitor` dashboard.
 
 ```bash
-# Example authenticated parse call against a self-hosted DokiTool Go instance
+# Example authenticated parse call using an authorized Bearer token (placeholder origin)
 curl -sS -H "Authorization: Bearer <DOKITOOL_API_TOKEN>" \
   "https://snap.example.com/api/parse?schema_version=1.0&url=https%3A%2F%2Fexample.com%2Fvideo%2F123"
 ```
@@ -412,9 +414,9 @@ curl -sS -H "Authorization: Bearer <DOKITOOL_API_TOKEN>" \
 | `SERVICE_NOT_CONFIGURED` | `service_unavailable` | Server capability disabled | 服务端该能力未启用 |
 | `INTERNAL_ERROR` | `unknown` | Internal service error | 服务内部错误 |
 
-## 8. Self-Hosted Go & `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.19`)
+## 8. Authorized `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.19`)
 
-- **Package & Runtime**: Zero-dependency Python 3.9+ PEP 517 package `dokitool-agent` (`v0.1.19`, stdlib only) distributed inside `tools/dokitool-agent/`.
+- **Availability & Runtime**: Zero-dependency Python 3.9+ stdlib client `dokitool-agent` (`v0.1.19`) maintained for authorized operators and Bearer-authenticated environments (not publicly distributed on PyPI or public wheel endpoints).
 - **MCP Protocol Family**: JSON-RPC 2.0 over stdio supporting handshake-based `initialize` protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` (stateless `2026-07-28` `server/discover` returns `-32601`).
 - **Mandatory Security Guardrails**:
   - **Env-Only Authentication**: Supply `DOKITOOL_API_TOKEN` via environment variables; passing `--token` / `-t` on CLI `argv` is rejected (exit code `2`) to prevent shell-history and `ps` exposure.
@@ -449,7 +451,7 @@ curl -sS -H "Authorization: Bearer <DOKITOOL_API_TOKEN>" \
 | `dokitool_download_media` | opt-in write (`--allow-write --output-dir`) | Download single item, bounded multi-item post (`all_items`/`item_ids`), or standalone audio attachment (`attachment_id`) into the jailed `--output-dir` (no-clobber default; `mux_with_ffmpeg` also requires `--allow-ffmpeg`). |
 | `dokitool_build_bundle` | opt-in write (`--allow-write --output-dir`) | Build a SHA-256-indexed local multimodal bundle in one parse inside the jailed `--output-dir` (`extract_keyframes`, `prepare_asr_audio`, and `mux_with_ffmpeg` additionally require `--allow-ffmpeg`). |
 
-### Self-Hosted CLI & Read-Only MCP Example Configuration
+### Authorized CLI & Read-Only MCP Example Configuration
 
 ```bash
 export DOKITOOL_API_BASE="https://snap.example.com"
@@ -479,4 +481,4 @@ dokitool-agent subtitles "https://example.com/video/123" --lang zh,en --sub-form
 
 ## 9. Operational Monitoring
 
-- `https://snap.dokitool.com/monitor` is a strictly read-only operational dashboard (`noindex, nofollow, noarchive`, zero public write endpoints) backed by `GET /api/stats` and `GET /api/monitor/patrol`, both requiring an `owner`-role Bearer token.
+- `https://snap.dokitool.com/monitor` is a strictly read-only operational dashboard (`noindex, nofollow, noarchive`, zero `/monitor` write controls) backed by `GET /api/stats`, `GET /api/monitor/patrol`, `GET /api/monitor/feedback`, and `GET /api/monitor/feedback/screenshot`, all requiring an `owner`-role Bearer token.

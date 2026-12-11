@@ -312,6 +312,228 @@
           }
         }
       }
+    },
+    "/api/feedback": {
+      "post": {
+        "operationId": "submitFeedback",
+        "summary": "Submit an in-app user issue report with optional EXIF-stripped screenshot",
+        "description": "Accepts user-submitted issue descriptions (`5..2000` chars), optional contact info (`<= 160` chars), and an optional JPG/PNG/WebP screenshot (`<= 5 MiB`, total multipart body `<= 6 MiB`). Enforces isolated per-IP/global anti-spam rate limiting, rejects cross-site fetches, strips EXIF/XMP/ICC metadata, blocks dimension/pixel bombs, stores records locally under `DOKITOOL_FEEDBACK_DIR` with automatic 30-day retention pruning and capacity limits, and never stores user cookies, IP addresses, or parsed media URLs.",
+        "security": [
+          {}
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SchemaVersionRequired"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "description"
+                ],
+                "properties": {
+                  "description": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 2000,
+                    "description": "Issue description (must not include passwords, cookies, Bearer tokens, or private signed URLs)."
+                  },
+                  "contact": {
+                    "type": "string",
+                    "maxLength": 160,
+                    "description": "Optional contact handle/email solely for follow-up."
+                  },
+                  "locale": {
+                    "type": "string",
+                    "enum": [
+                      "",
+                      "zh-CN",
+                      "en"
+                    ]
+                  },
+                  "page": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "screenshot": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "Optional JPG, PNG, or WebP screenshot (<= 5 MiB; server validates magic bytes, enforces <= 8192x8192 / 25 MP, and strips EXIF/XMP/ICC metadata)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Feedback accepted and stored with 30-day auto-expiry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackSubmitSuccess"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestFailure"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedFailure"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenFailure"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowedPostFailure"
+          },
+          "409": {
+            "$ref": "#/components/responses/SchemaVersionConflictFailure"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLargeFailure"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaTypeFailure"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitedFailure"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalErrorFailure"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailableFailure"
+          }
+        }
+      }
+    },
+    "/api/monitor/feedback": {
+      "get": {
+        "operationId": "listMonitorFeedback",
+        "summary": "List stored user feedback reports (owner role required, read-only)",
+        "description": "Read-only Owner endpoint backing the `/monitor` feedback inbox. Prunes expired (> 30 days) records before returning the latest non-expired submissions and storage usage metrics without exposing local filesystem paths, IP addresses, or credentials. Strictly requires an `owner`-role Bearer credential (`agent` / `friend` roles receive `403 FORBIDDEN`). When `DOKITOOL_FEEDBACK_DIR` is unset, returns `200 OK` with `enabled: false` and an empty list.",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SchemaVersionOptional"
+          },
+          {
+            "$ref": "#/components/parameters/FeedbackLimit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read-only list of non-expired user feedback reports and retention/storage metadata.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackInboxSuccess"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestFailure"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedFailure"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenFailure"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowedFailure"
+          },
+          "409": {
+            "$ref": "#/components/responses/SchemaVersionConflictFailure"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitedFailure"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalErrorFailure"
+          }
+        }
+      }
+    },
+    "/api/monitor/feedback/screenshot": {
+      "get": {
+        "operationId": "getMonitorFeedbackScreenshot",
+        "summary": "Read a sanitized feedback screenshot (owner role required, read-only)",
+        "description": "Returns the EXIF-stripped screenshot image (`image/jpeg`, `image/png`, or `image/webp`) for a non-expired feedback ID with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and `Cache-Control: private, no-store`. Strictly requires an `owner`-role Bearer credential; never mounted as a public static file.",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/SchemaVersionOptional"
+          },
+          {
+            "$ref": "#/components/parameters/FeedbackId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sanitized feedback screenshot binary.",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequestFailure"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedFailure"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenFailure"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFoundFailure"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowedFailure"
+          },
+          "409": {
+            "$ref": "#/components/responses/SchemaVersionConflictFailure"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimitedFailure"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalErrorFailure"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -356,6 +578,13 @@
       },
       "AllowGet": {
         "description": "Allowed HTTP methods (`GET`).",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "AllowPost": {
+        "description": "Allowed HTTP methods (`POST`).",
         "required": false,
         "schema": {
           "type": "string"
@@ -426,6 +655,27 @@
             "1"
           ]
         }
+      },
+      "FeedbackLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Optional maximum number of recent feedback records to return (`1..200`, default `50`).",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "FeedbackId": {
+        "name": "id",
+        "in": "query",
+        "required": true,
+        "description": "Strict feedback identifier (`fb_<14-digit-UTC>_<12-hex>`).",
+        "schema": {
+          "type": "string",
+          "pattern": "^fb_[0-9]{14}_[a-f0-9]{12}$"
+        }
       }
     },
     "responses": {
@@ -491,6 +741,41 @@
             "$ref": "#/components/headers/AllowGet"
           }
         },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        }
+      },
+      "MethodNotAllowedPostFailure": {
+        "description": "HTTP method not permitted (`METHOD_NOT_ALLOWED`; endpoint requires `POST`).",
+        "headers": {
+          "Allow": {
+            "$ref": "#/components/headers/AllowPost"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        }
+      },
+      "PayloadTooLargeFailure": {
+        "description": "Request body or uploaded screenshot exceeds configured size cap (`PAYLOAD_TOO_LARGE`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        }
+      },
+      "UnsupportedMediaTypeFailure": {
+        "description": "Request Content-Type is not supported by this endpoint (`UNSUPPORTED_MEDIA_TYPE`).",
         "content": {
           "application/json": {
             "schema": {
@@ -5080,6 +5365,240 @@
           },
           "data": {
             "$ref": "#/components/schemas/PatrolSnapshot"
+          }
+        }
+      },
+      "FeedbackSubmitReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "created_at",
+          "expires_at",
+          "retention_days",
+          "has_screenshot"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^fb_[0-9]{14}_[a-f0-9]{12}$"
+          },
+          "created_at": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "expires_at": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          },
+          "has_screenshot": {
+            "type": "boolean"
+          }
+        }
+      },
+      "FeedbackSubmitSuccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "code",
+          "data"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "const": "1.0"
+          },
+          "code": {
+            "type": "string",
+            "const": "OK"
+          },
+          "data": {
+            "$ref": "#/components/schemas/FeedbackSubmitReceipt"
+          }
+        }
+      },
+      "FeedbackScreenshotMeta": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ext",
+          "mime_type",
+          "width",
+          "height",
+          "size_bytes",
+          "sha256"
+        ],
+        "properties": {
+          "ext": {
+            "type": "string",
+            "enum": [
+              "jpg",
+              "png",
+              "webp"
+            ]
+          },
+          "mime_type": {
+            "type": "string",
+            "enum": [
+              "image/jpeg",
+              "image/png",
+              "image/webp"
+            ]
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8192
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8192
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5242880
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      },
+      "FeedbackRecord": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "id",
+          "created_at",
+          "expires_at",
+          "description",
+          "has_screenshot"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^fb_[0-9]{14}_[a-f0-9]{12}$"
+          },
+          "created_at": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "expires_at": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "contact": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "locale": {
+            "type": "string",
+            "enum": [
+              "",
+              "zh-CN",
+              "en"
+            ]
+          },
+          "page": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "has_screenshot": {
+            "type": "boolean"
+          },
+          "screenshot": {
+            "$ref": "#/components/schemas/FeedbackScreenshotMeta"
+          }
+        }
+      },
+      "FeedbackInboxSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "enabled",
+          "retention_days",
+          "total",
+          "with_screenshot",
+          "used_bytes",
+          "max_bytes",
+          "max_items",
+          "items"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "with_screenshot": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "max_items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/FeedbackRecord"
+            }
+          }
+        }
+      },
+      "FeedbackInboxSuccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "code",
+          "data"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "string",
+            "const": "1.0"
+          },
+          "code": {
+            "type": "string",
+            "const": "OK"
+          },
+          "data": {
+            "$ref": "#/components/schemas/FeedbackInboxSnapshot"
           }
         }
       }

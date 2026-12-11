@@ -192,6 +192,61 @@ const ExtensionDownloadModal = defineAsyncComponent({
   },
 });
 const showExtensionModal = ref(false);
+let feedbackModalModule;
+const loadFeedbackModal = () =>
+  (feedbackModalModule ??= import("./components/FeedbackModal.vue").catch(
+    (error) => {
+      feedbackModalModule = undefined;
+      throw error;
+    },
+  ));
+const FeedbackModal = defineAsyncComponent({
+  loader: loadFeedbackModal,
+  errorComponent: {
+    setup: () => () =>
+      h(
+        "div",
+        {
+          role: "dialog",
+          "aria-modal": "true",
+          class:
+            "fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/60 p-4",
+          onClick: (e) => {
+            if (e.target === e.currentTarget) showFeedbackModal.value = false;
+          },
+        },
+        h(
+          "div",
+          {
+            class:
+              "w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 text-center shadow-2xl dark:border-slate-700 dark:bg-slate-900",
+          },
+          [
+            h(
+              "p",
+              { class: "text-sm text-slate-700 dark:text-slate-200" },
+              locale.value === "en"
+                ? "Site assets were updated. Refresh this page to open the feedback dialog."
+                : "页面资源已更新，请刷新页面后重新打开问题反馈窗口。",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class:
+                  "mt-4 rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 dark:border-slate-600 dark:text-slate-200",
+                onClick: () => {
+                  showFeedbackModal.value = false;
+                },
+              },
+              locale.value === "en" ? "Close" : "关闭",
+            ),
+          ],
+        ),
+      ),
+  },
+});
+const showFeedbackModal = ref(false);
 let downloadCardModule;
 const loadDownloadCard = () =>
   (downloadCardModule ??= import("./components/DownloadCard.vue").catch(
@@ -729,6 +784,26 @@ const openExtensionModal = () => {
   void extRuntime.refreshLatestExtensionVersion({
     cooldownMs: MODAL_VERSION_CHECK_COOLDOWN_MS,
   });
+};
+
+const activeFeedbackPageContext = computed(() => {
+  if (activeRouteKind.value === "batch") return "batch";
+  if (activeRouteKind.value === "extension") return "extension";
+  if (activePlatformId.value) return `/${activePlatformId.value}/`;
+  return "home";
+});
+
+const openFeedbackModal = () => {
+  showFeedbackModal.value = true;
+};
+
+const handleFeedbackSubmitted = () => {
+  showToast(
+    locale.value === "en"
+      ? "Feedback submitted. Thank you!"
+      : "问题反馈已提交，感谢反馈！",
+    "success",
+  );
 };
 
 const recheckExtensionFromGuide = () => {
@@ -1313,6 +1388,13 @@ onUnmounted(() => {
       @close="showExtensionModal = false"
       @navigate-route="handleNavigateRoute"
     />
+    <FeedbackModal
+      v-if="isReady && showFeedbackModal"
+      :locale="locale"
+      :page-context="activeFeedbackPageContext"
+      @close="showFeedbackModal = false"
+      @submitted="handleFeedbackSubmitted"
+    />
     <DownloadCard
       v-if="videoStore.downloads.length > 0"
       :downloads="videoStore.downloads"
@@ -1368,6 +1450,7 @@ onUnmounted(() => {
       @toggle-theme="toggleTheme"
       @set-locale="setLocale"
       @open-extension="openExtensionModal"
+      @open-feedback="openFeedbackModal"
       @navigate-route="handleNavigateRoute"
     />
 
@@ -1648,6 +1731,7 @@ onUnmounted(() => {
       :active-platform-id="activePlatformId"
       :active-route-kind="activeRouteKind"
       @open-extension="openExtensionModal"
+      @open-feedback="openFeedbackModal"
       @navigate-route="handleNavigateRoute"
     />
   </div>

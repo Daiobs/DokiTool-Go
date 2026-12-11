@@ -31,6 +31,8 @@ const (
 	tiktokHelper
 	statsRoute
 	patrolRoute
+	feedbackSubmitRoute
+	feedbackMonitorRoute
 	healthRoute
 	routeCount
 )
@@ -52,6 +54,10 @@ func classify(path string) route {
 		return statsRoute
 	case "/api/monitor/patrol":
 		return patrolRoute
+	case feedbackSubmitPath:
+		return feedbackSubmitRoute
+	case feedbackMonitorPath, feedbackMonitorScreenshotPath:
+		return feedbackMonitorRoute
 	case "/api/short_videos", "/api/douyin", "/api/ksjx", "/api/bilibili", "/api/xhsjx", "/api/toutiao":
 		return legacy
 	case tbvideoOutcomePath:
@@ -225,6 +231,17 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 		GlobalConcurrency: max(config.Parse.ClientConcurrency, 32),
 	}
 
+	// Isolated anti-spam pool for public POST /api/feedback so user submissions
+	// or floods never contend with parse, finalize, catalog, or owner pools.
+	feedbackCfg := PoolConfig{
+		ClientBurst:       3,
+		ClientRPS:         1.0 / 300.0, // 3 immediate, then 1 every 5 minutes per IP
+		ClientConcurrency: 1,
+		GlobalBurst:       20,
+		GlobalRPS:         0.5, // up to 30/min globally
+		GlobalConcurrency: 4,
+	}
+
 	adm := &admission{
 		next:               next,
 		pullControl:        pullControl,
@@ -246,6 +263,7 @@ func WithAdmissionWithRegistry(next, pullControl http.Handler, mode, edgeKey str
 		youtubeEJS:         newConfiguredPool(config.YouTubeEJS, config.MaxClients),
 		catalog:            newConfiguredPool(config.Catalog, config.MaxClients),
 		reports:            newConfiguredPool(config.Reports, config.MaxClients),
+		feedback:           newConfiguredPool(feedbackCfg, config.MaxClients),
 		relay:              newConfiguredPool(config.Relay, config.MaxClients),
 		owner:              ownerFallback,
 	}
@@ -268,22 +286,22 @@ func ReloadAPIKeys(handler http.Handler, next *APIKeyRegistry) bool {
 }
 
 type admission struct {
-	next, pullControl                                                                                    http.Handler
-	edgeKey                                                                                              string
-	now                                                                                                  func() time.Time
-	stats                                                                                                *Stats
-	public, resolve, tiktokFinalize, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports *pool
-	bodyGate                                                                                             *finalizeBodyGate
-	authBodyGate                                                                                         *finalizeBodyGate
-	coalesce                                                                                             *coalescePool
-	fastBudget                                                                                           *fastPlatformBudget
-	coalesceMaxWaiters                                                                                   int
-	disableCoalesce                                                                                      bool
-	owner                                                                                                *keyPool
-	rejections                                                                                           admRejectCounters
-	reloadMu                                                                                             sync.Mutex
-	runtimeReloadMu                                                                                      sync.Mutex
-	keys                                                                                                 atomic.Pointer[APIKeyRegistry]
+	next, pullControl                                                                                              http.Handler
+	edgeKey                                                                                                        string
+	now                                                                                                            func() time.Time
+	stats                                                                                                          *Stats
+	public, resolve, tiktokFinalize, youtubeSlow, slow, genericSlow, youtubeEJS, catalog, relay, reports, feedback *pool
+	bodyGate                                                                                                       *finalizeBodyGate
+	authBodyGate                                                                                                   *finalizeBodyGate
+	coalesce                                                                                                       *coalescePool
+	fastBudget                                                                                                     *fastPlatformBudget
+	coalesceMaxWaiters                                                                                             int
+	disableCoalesce                                                                                                bool
+	owner                                                                                                          *keyPool
+	rejections                                                                                                     admRejectCounters
+	reloadMu                                                                                                       sync.Mutex
+	runtimeReloadMu                                                                                                sync.Mutex
+	keys                                                                                                           atomic.Pointer[APIKeyRegistry]
 }
 
 // slowPerPlatformLimit caps any single social slow platform (x, instagram,
@@ -480,7 +498,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	authValues := r.Header.Values("Authorization")
 	r.Header.Del("Authorization")
 	reg := a.keys.Load()
-	if kind == statsRoute || kind == patrolRoute {
+	if kind == statsRoute || kind == patrolRoute || kind == feedbackMonitorRoute {
 		if len(authValues) == 0 {
 			if retry := a.public.chargeClient(client, a.now()); retry > 0 {
 				a.rejections.record(admRejectAuthFailureThrottle)
@@ -511,6 +529,8 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			msg := "当前凭据无权访问统计接口"
 			if kind == patrolRoute {
 				msg = "当前凭据无权访问巡检接口"
+			} else if kind == feedbackMonitorRoute {
+				msg = "当前凭据无权访问问题反馈接口"
 			}
 			rejectForbiddenWithMessage(w, r, kind, msg)
 			return
@@ -542,7 +562,7 @@ func (a *admission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r = r.WithContext(withAuthenticatedKey(r.Context(), key, true))
-		if kind != telemetry {
+		if kind != telemetry && kind != feedbackSubmitRoute {
 			a.serveAuthenticated(w, r, key, kind, path, wallStart)
 			return
 		}
@@ -1064,6 +1084,8 @@ func (a *admission) selectPool(r *http.Request, kind route, path string) (*pool,
 	switch kind {
 	case telemetry:
 		return a.reports, ""
+	case feedbackSubmitRoute:
+		return a.feedback, ""
 	case catalogRoute:
 		return a.catalog, ""
 	case youtubeHelper:
@@ -2114,7 +2136,7 @@ func rejectUnauthorized(w http.ResponseWriter, r *http.Request, kind route) {
 func rejectUnauthorizedWithMessage(w http.ResponseWriter, r *http.Request, kind route, message string) {
 	w.Header().Set("WWW-Authenticate", `Bearer realm="dokitool"`)
 	payload := unified.Object{"code": http.StatusUnauthorized, "msg": message, "data": nil}
-	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
+	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute || kind == feedbackSubmitRoute || kind == feedbackMonitorRoute {
 		payload = contractErrorForStatus(http.StatusUnauthorized, message)
 	}
 	if r.Method == http.MethodHead {
@@ -2129,7 +2151,7 @@ func rejectUnauthorizedWithMessage(w http.ResponseWriter, r *http.Request, kind 
 
 func rejectForbiddenWithMessage(w http.ResponseWriter, r *http.Request, kind route, message string) {
 	payload := unified.Object{"code": http.StatusForbidden, "msg": message, "data": nil}
-	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
+	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute || kind == feedbackSubmitRoute || kind == feedbackMonitorRoute {
 		payload = contractErrorWithCode(OutcomeForbidden, message, false)
 	}
 	if r.Method == http.MethodHead {
@@ -2144,6 +2166,9 @@ func rejectForbiddenWithMessage(w http.ResponseWriter, r *http.Request, kind rou
 
 func rejectAdmission(w http.ResponseWriter, r *http.Request, kind route, status, retry int) {
 	label := "解析"
+	if kind == feedbackSubmitRoute {
+		label = "反馈"
+	}
 	code, message := "RATE_LIMITED", label+"请求过于频繁，请稍后重试"
 	if status == http.StatusServiceUnavailable {
 		code, message = "SERVICE_NOT_CONFIGURED", label+"服务暂时不可用，请稍后重试"
@@ -2152,7 +2177,7 @@ func rejectAdmission(w http.ResponseWriter, r *http.Request, kind route, status,
 		w.Header().Set("Retry-After", strconv.Itoa(retry))
 	}
 	payload := unified.Object{"code": status, "msg": message, "data": nil}
-	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute {
+	if kind == parser || kind == catalogRoute || kind == youtubeHelper || kind == tiktokHelper || kind == statsRoute || kind == patrolRoute || kind == feedbackSubmitRoute || kind == feedbackMonitorRoute {
 		payload = contractErrorWithCode(code, message, status == http.StatusTooManyRequests)
 		if status == http.StatusTooManyRequests {
 			unified.Map(payload["error"])["retry_after_seconds"] = retry

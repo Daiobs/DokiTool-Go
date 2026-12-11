@@ -1,5 +1,10 @@
 import { isValidStatsSnapshot, type StatsSnapshot } from "./statsTypes";
 import { isValidPatrolSnapshot, type PatrolSnapshot } from "./patrolTypes";
+import {
+  isValidFeedbackId,
+  isValidFeedbackInboxSnapshot,
+  type FeedbackInboxSnapshot,
+} from "./feedbackTypes";
 
 // ============================================================================
 // Constants & Types
@@ -15,10 +20,15 @@ export const OWNER_TOKEN_LOCAL_KEY = "dokitool_monitor_owner_token_local";
 
 export const SAME_ORIGIN_STATS_URL = "/api/stats?schema_version=1.0";
 export const SAME_ORIGIN_PATROL_URL = "/api/monitor/patrol?schema_version=1.0";
+export const SAME_ORIGIN_FEEDBACK_URL = "/api/monitor/feedback?schema_version=1.0";
+export const SAME_ORIGIN_FEEDBACK_SCREENSHOT_URL =
+  "/api/monitor/feedback/screenshot?schema_version=1.0";
 export const MONITOR_UNAUTHORIZED_MESSAGE =
   "HTTP 401：当前凭据无效或非 owner 角色（/api/stats 仅对 owner 开放）";
 export const MONITOR_PATROL_UNAUTHORIZED_MESSAGE =
   "HTTP 401：巡检接口鉴权失败（/api/monitor/patrol 仅对 owner 开放）";
+export const MONITOR_FEEDBACK_UNAUTHORIZED_MESSAGE =
+  "HTTP 401：反馈接口鉴权失败（/api/monitor/feedback 仅对 owner 开放）";
 
 export interface StoredOwnerToken {
   token: string;
@@ -40,6 +50,24 @@ export type FetchSameOriginOwnerStatsResult =
 
 export type FetchSameOriginOwnerPatrolResult =
   | { ok: true; patrol: PatrolSnapshot; fetchedAt: number }
+  | {
+      ok: false;
+      kind: "unauthorized" | "not_found" | "error";
+      status: number;
+      message: string;
+    };
+
+export type FetchSameOriginOwnerFeedbackResult =
+  | { ok: true; inbox: FeedbackInboxSnapshot; fetchedAt: number }
+  | {
+      ok: false;
+      kind: "unauthorized" | "not_found" | "error";
+      status: number;
+      message: string;
+    };
+
+export type FetchSameOriginOwnerFeedbackScreenshotResult =
+  | { ok: true; dataUrl: string }
   | {
       ok: false;
       kind: "unauthorized" | "not_found" | "error";
@@ -515,6 +543,224 @@ export async function fetchSameOriginOwnerPatrol(
         err instanceof Error && err.message
           ? err.message
           : "无法连接巡检快照接口",
+    };
+  }
+}
+
+// ============================================================================
+// Same-Origin Cookie-Free Read-Only `/api/monitor/feedback` Client
+// ============================================================================
+
+const ALLOWED_FEEDBACK_SCREENSHOT_MIMES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  if (typeof globalThis.btoa === "function") {
+    return globalThis.btoa(binary);
+  }
+  const Buf = (globalThis as { Buffer?: { from: (arr: Uint8Array) => { toString: (enc: string) => string } } }).Buffer;
+  if (Buf) {
+    return Buf.from(bytes).toString("base64");
+  }
+  throw new Error("当前环境缺少 base64 编码支持");
+}
+
+export async function fetchSameOriginOwnerFeedback(
+  token: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<FetchSameOriginOwnerFeedbackResult> {
+  const normalizedToken = typeof token === "string" ? token.trim() : "";
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      kind: "error",
+      status: 0,
+      message: "当前运行环境不支持 fetch 请求",
+    };
+  }
+
+  try {
+    const resp = await fetchImpl(SAME_ORIGIN_FEEDBACK_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${normalizedToken}`,
+        Accept: "application/json",
+      },
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        kind: "not_found",
+        status: 404,
+        message: "服务端尚未提供 /api/monitor/feedback 接口",
+      };
+    }
+
+    const payload = await resp.json().catch(() => null);
+    if (
+      resp.status === 200 &&
+      payload &&
+      typeof payload === "object" &&
+      (payload as { code?: unknown }).code === "OK" &&
+      isValidFeedbackInboxSnapshot((payload as { data?: unknown }).data)
+    ) {
+      return {
+        ok: true,
+        inbox: (payload as { data: FeedbackInboxSnapshot }).data,
+        fetchedAt: Date.now(),
+      };
+    }
+
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        ok: false,
+        kind: "unauthorized",
+        status: resp.status,
+        message:
+          resp.status === 403
+            ? "当前凭据角色无权访问问题反馈接口（需要 owner 角色令牌）"
+            : MONITOR_FEEDBACK_UNAUTHORIZED_MESSAGE,
+      };
+    }
+
+    if (resp.status === 200) {
+      return {
+        ok: false,
+        kind: "error",
+        status: 200,
+        message: "问题反馈响应结构异常，请检查服务端版本",
+      };
+    }
+
+    return {
+      ok: false,
+      kind: "error",
+      status: resp.status,
+      message: `问题反馈接口请求失败（HTTP ${resp.status}）`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      kind: "error",
+      status: 0,
+      message:
+        err instanceof Error && err.message
+          ? err.message
+          : "无法连接问题反馈接口",
+    };
+  }
+}
+
+export async function fetchSameOriginOwnerFeedbackScreenshot(
+  token: string,
+  id: string,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<FetchSameOriginOwnerFeedbackScreenshotResult> {
+  const normalizedToken = typeof token === "string" ? token.trim() : "";
+  if (!isValidFeedbackId(id)) {
+    return {
+      ok: false,
+      kind: "error",
+      status: 400,
+      message: "反馈编号格式无效",
+    };
+  }
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      kind: "error",
+      status: 0,
+      message: "当前运行环境不支持 fetch 请求",
+    };
+  }
+
+  try {
+    const url = `${SAME_ORIGIN_FEEDBACK_SCREENSHOT_URL}&id=${encodeURIComponent(id)}`;
+    const resp = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${normalizedToken}`,
+        Accept: "image/jpeg, image/png, image/webp",
+      },
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+
+    if (resp.status === 404) {
+      return {
+        ok: false,
+        kind: "not_found",
+        status: 404,
+        message: "截图不存在或已过期自动清理",
+      };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        ok: false,
+        kind: "unauthorized",
+        status: resp.status,
+        message: "截图鉴权失败（需要 owner 角色令牌）",
+      };
+    }
+    if (resp.status !== 200) {
+      return {
+        ok: false,
+        kind: "error",
+        status: resp.status,
+        message: `截图加载失败（HTTP ${resp.status}）`,
+      };
+    }
+
+    const contentType = (resp.headers?.get?.("content-type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (!ALLOWED_FEEDBACK_SCREENSHOT_MIMES.has(contentType)) {
+      return {
+        ok: false,
+        kind: "error",
+        status: 200,
+        message: "截图响应格式不受支持",
+      };
+    }
+
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0 || buf.byteLength > 5 * 1024 * 1024) {
+      return {
+        ok: false,
+        kind: "error",
+        status: 200,
+        message: "截图体积超出安全范围",
+      };
+    }
+    const base64 = bytesToBase64(new Uint8Array(buf));
+    return {
+      ok: true,
+      dataUrl: `data:${contentType};base64,${base64}`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      kind: "error",
+      status: 0,
+      message:
+        err instanceof Error && err.message
+          ? err.message
+          : "无法加载截图，请稍后重试",
     };
   }
 }

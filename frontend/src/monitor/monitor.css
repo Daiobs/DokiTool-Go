@@ -3207,3 +3207,113 @@ body {
   gap: 8px;
   flex-wrap: wrap;
 }
+
+.mon-fb-summary {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--sp-radius-sm);
+  background: var(--sp-subtle-bg);
+  border: 1px solid var(--sp-border);
+  font-size: 12px;
+  color: var(--sp-text-secondary);
+}
+
+.mon-fb-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mon-fb-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--sp-radius-sm);
+  border: 1px solid var(--sp-border);
+  background: var(--sp-subtle-bg);
+}
+
+.mon-fb-item__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mon-fb-item__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mon-fb-item__id {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--sp-accent-text-strong);
+}
+
+.mon-fb-item__time,
+.mon-fb-item__expires {
+  font-size: 11.5px;
+  color: var(--sp-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mon-fb-item__desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--sp-text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mon-fb-item__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--sp-border);
+}
+
+.mon-fb-contact {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.mon-fb-shot-box {
+  padding: 10px;
+  border-radius: var(--sp-radius-sm);
+  border: 1px solid var(--sp-border);
+  background: var(--sp-card-bg);
+}
+
+.mon-fb-shot-img {
+  display: block;
+  max-width: 100%;
+  max-height: 460px;
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--sp-border);
+}
+
+.mon-fb-shot-err {
+  margin: 0;
+  font-size: 12px;
+  color: var(--sp-danger-text);
+}

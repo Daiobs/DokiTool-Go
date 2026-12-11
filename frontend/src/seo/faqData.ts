@@ -23,7 +23,7 @@ export const FAQ_CONTENT: Readonly<Record<FaqLocale, FaqLocaleContent>> =
       faqs: Object.freeze([
         {
           q: "解析和下载真的免费吗？需要注册或登录吗？",
-          a: "完全免费，无需注册账号、登录平台或关注任何公众号。解析与下载过程不会收集你的账号信息或浏览器 Cookie，所有视频、图片和字幕均由浏览器直连原平台保存，不经过本站服务器存储或中转。请警惕仿冒本站的付费「高级解析」陷阱。",
+          a: "完全免费，无需注册账号、登录平台或关注任何公众号。解析与下载过程不会收集你的账号信息或浏览器 Cookie，所有视频、图片和字幕均由浏览器直连原平台保存，主站解析下载零存储、不中转任何媒体文件；仅当你主动提交「问题反馈」时，反馈文字与自动清除 EXIF 后的可选截图会在服务端短期留存最长 30 天用于排查并到期自动清理。请警惕仿冒本站的付费「高级解析」陷阱。",
         },
         {
           q: "哪些平台网页直接就能下？什么时候推荐安装 Chrome 扩展？",
@@ -49,7 +49,7 @@ export const FAQ_CONTENT: Readonly<Record<FaqLocale, FaqLocaleContent>> =
       faqs: Object.freeze([
         {
           q: "Is DokiTool really free? Do I need to sign up or log in?",
-          a: 'Yes, it is completely free with no account registration or login required. We never collect your account credentials or browser cookies—videos, images, and subtitles are saved directly by your browser from the original platform without server storage or media relay. Beware of third-party paid "premium parsing" scams.',
+          a: 'Yes, it is completely free with no account registration or login required. We never collect your account credentials or browser cookies—videos, images, and subtitles are saved directly by your browser from the original platform with zero server media storage or relay. Only optional reports you voluntarily submit through the in-app "Report an Issue" form (including EXIF-stripped screenshots) are retained for up to 30 days for troubleshooting and auto-deleted afterward. Beware of third-party paid "premium parsing" scams.',
         },
         {
           q: "Which platforms work directly in the browser vs with the Chrome extension?",

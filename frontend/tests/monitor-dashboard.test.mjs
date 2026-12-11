@@ -1927,15 +1927,16 @@ test("Post-#37: statsTypes & MonitorApp.vue render ytdlp_pools, stale_hits, circ
     await new Promise((r) => setTimeout(r, 25));
     await mounted.flush();
 
-    // Only GET /api/stats and read-only GET /api/monitor/patrol — zero write HTTP methods
-    assert.ok(fetchRequests.length >= 1 && fetchRequests.length <= 2);
+    // Only GET /api/stats and read-only GET /api/monitor/{patrol,feedback} — zero write HTTP methods
+    assert.ok(fetchRequests.length >= 1 && fetchRequests.length <= 3);
     assert.equal(fetchRequests[0].url, "/api/stats?schema_version=1.0");
     assert.ok(
       fetchRequests.every(
         (req) =>
           req.method === "GET" &&
           (req.url === "/api/stats?schema_version=1.0" ||
-            req.url === "/api/monitor/patrol?schema_version=1.0"),
+            req.url === "/api/monitor/patrol?schema_version=1.0" ||
+            req.url === "/api/monitor/feedback?schema_version=1.0"),
       ),
     );
 
@@ -2934,7 +2935,8 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
         (r) =>
           r.method === "GET" &&
           (r.url === "/api/stats?schema_version=1.0" ||
-            r.url === "/api/monitor/patrol?schema_version=1.0"),
+            r.url === "/api/monitor/patrol?schema_version=1.0" ||
+            r.url === "/api/monitor/feedback?schema_version=1.0"),
       ),
       "/monitor must remain passive read-only GET",
     );

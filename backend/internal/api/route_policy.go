@@ -67,6 +67,12 @@ var routePolicies = [routeCount]routePolicy{
 	patrolRoute: {
 		nonPlatformReason: "owner-only read-only platform patrol snapshot endpoint",
 	},
+	feedbackSubmitRoute: {
+		nonPlatformReason: "public user feedback submission endpoint with isolated anti-spam budget",
+	},
+	feedbackMonitorRoute: {
+		nonPlatformReason: "owner-only read-only feedback inbox and sanitized screenshot viewer",
+	},
 	healthRoute: {
 		nonPlatformReason: "lightweight liveness probe performing zero upstream calls",
 	},

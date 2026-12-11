@@ -51,6 +51,9 @@ func TestRoutePoliciesCoverEveryRouteExhaustively(t *testing.T) {
 		{"/api/platforms", false, ""},
 		{"/api/stats", false, ""},
 		{"/api/monitor/patrol", false, ""},
+		{"/api/feedback", false, ""},
+		{"/api/monitor/feedback", false, ""},
+		{"/api/monitor/feedback/screenshot", false, ""},
 	} {
 		pol := policyForRoute(classify(tc.path))
 		if pol.enforceKillSwitch != tc.wantKillSwitch || pol.staticPlatform != tc.wantStaticPlat {

@@ -4,6 +4,8 @@ import {
   applyMonitorTheme,
   clearStoredOwnerToken,
   copyTextToClipboard,
+  fetchSameOriginOwnerFeedback,
+  fetchSameOriginOwnerFeedbackScreenshot,
   fetchSameOriginOwnerPatrol,
   fetchSameOriginOwnerStats,
   getNextMonitorTheme,
@@ -48,11 +50,13 @@ import {
   roleBadgeClass,
   type PlatformSortKey,
 } from "./monitorViewModel";
+import FeedbackInboxCard from "./components/FeedbackInboxCard.vue";
 import PlatformPatrolCard from "./components/PlatformPatrolCard.vue";
 import ProtectionPolicySection from "./components/ProtectionPolicySection.vue";
 import ShanghaiTelemetryCard from "./components/ShanghaiTelemetryCard.vue";
 import TikTokRiskCard from "./components/TikTokRiskCard.vue";
 import YouTubeHelperCard from "./components/YouTubeHelperCard.vue";
+import type { FeedbackInboxSnapshot } from "./feedbackTypes";
 import {
   formatPatrolStatusBadge,
   formatPatrolTimestamp,
@@ -79,6 +83,16 @@ const patrolLoading = ref<boolean>(false);
 const patrolUnsupported = ref<boolean>(false);
 const patrolError = ref<string>("");
 let patrolGeneration = 0;
+
+// Read-only Owner feedback inbox state (independent from /api/stats)
+const feedbackInbox = ref<FeedbackInboxSnapshot | null>(null);
+const feedbackLoading = ref<boolean>(false);
+const feedbackUnsupported = ref<boolean>(false);
+const feedbackError = ref<string>("");
+const feedbackScreenshotUrls = ref<Record<string, string>>({});
+const feedbackScreenshotLoading = ref<Record<string, boolean>>({});
+const feedbackScreenshotErrors = ref<Record<string, string>>({});
+let feedbackGeneration = 0;
 
 // Owner unlock form state (never persisted until 200 OK)
 let activeToken = "";
@@ -213,6 +227,7 @@ function clearAutoRefreshTimer() {
 function lockDashboard(reasonError = "") {
   fetchGeneration += 1;
   patrolGeneration += 1;
+  feedbackGeneration += 1;
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   clearStoredOwnerToken();
@@ -229,12 +244,74 @@ function lockDashboard(reasonError = "") {
   patrolLoading.value = false;
   patrolUnsupported.value = false;
   patrolError.value = "";
+  feedbackInbox.value = null;
+  feedbackLoading.value = false;
+  feedbackUnsupported.value = false;
+  feedbackError.value = "";
+  feedbackScreenshotUrls.value = {};
+  feedbackScreenshotLoading.value = {};
+  feedbackScreenshotErrors.value = {};
   lastFetchedAt.value = null;
   staleError.value = "";
   authError.value = reasonError;
   initialLoading.value = false;
   refreshing.value = false;
   submitting.value = false;
+}
+
+async function refreshFeedback() {
+  if (!activeToken) return;
+  const myGen = ++feedbackGeneration;
+  feedbackLoading.value = true;
+  try {
+    const res = await fetchSameOriginOwnerFeedback(activeToken);
+    if (myGen !== feedbackGeneration) return;
+    if (res.ok) {
+      feedbackInbox.value = res.inbox;
+      feedbackUnsupported.value = false;
+      feedbackError.value = "";
+      return;
+    }
+    if (res.kind === "not_found") {
+      feedbackInbox.value = null;
+      feedbackUnsupported.value = true;
+      feedbackError.value = "";
+      return;
+    }
+    // Never lock /api/stats or wipe Owner tokens from a /api/monitor/feedback failure.
+    feedbackUnsupported.value = false;
+    feedbackError.value = res.message;
+  } finally {
+    if (myGen === feedbackGeneration) {
+      feedbackLoading.value = false;
+    }
+  }
+}
+
+async function handleLoadFeedbackScreenshot(id: string) {
+  if (!activeToken || feedbackScreenshotUrls.value[id] || feedbackScreenshotLoading.value[id]) {
+    return;
+  }
+  const myGen = feedbackGeneration;
+  feedbackScreenshotLoading.value = { ...feedbackScreenshotLoading.value, [id]: true };
+  feedbackScreenshotErrors.value = { ...feedbackScreenshotErrors.value, [id]: "" };
+  try {
+    const res = await fetchSameOriginOwnerFeedbackScreenshot(activeToken, id);
+    if (myGen !== feedbackGeneration) return;
+    if (res.ok) {
+      feedbackScreenshotUrls.value = { ...feedbackScreenshotUrls.value, [id]: res.dataUrl };
+      return;
+    }
+    feedbackScreenshotErrors.value = { ...feedbackScreenshotErrors.value, [id]: res.message };
+  } finally {
+    if (myGen === feedbackGeneration) {
+      feedbackScreenshotLoading.value = { ...feedbackScreenshotLoading.value, [id]: false };
+    }
+  }
+}
+
+function handleCopyFeedbackContact(contact: string) {
+  void copyTextToClipboard(contact);
 }
 
 async function refreshPatrol() {
@@ -291,6 +368,7 @@ function applyUnlockedSnapshot(
   autoRefreshEnabled.value = readMonitorAutoRefresh();
   syncAutoRefreshTimer();
   void refreshPatrol();
+  void refreshFeedback();
 }
 
 async function handleUnlock() {
@@ -346,6 +424,7 @@ async function refreshStats(includePatrol = false) {
       staleError.value = "";
       if (includePatrol) {
         void refreshPatrol();
+        void refreshFeedback();
       }
       return;
     }
@@ -492,6 +571,8 @@ onMounted(async () => {
 onUnmounted(() => {
   fetchGeneration += 1;
   patrolGeneration += 1;
+  feedbackGeneration += 1;
+  feedbackScreenshotUrls.value = {};
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   if (typeof document !== "undefined") {
@@ -2211,6 +2292,22 @@ onUnmounted(() => {
           :unsupported="patrolUnsupported"
           :error-message="patrolError"
           @refresh="refreshPatrol()"
+        />
+
+        <!-- ================================================================ -->
+        <!-- Section 4.6: 用户问题反馈（只读，独立于 /api/stats）                 -->
+        <!-- ================================================================ -->
+        <FeedbackInboxCard
+          :inbox="feedbackInbox"
+          :loading="feedbackLoading"
+          :unsupported="feedbackUnsupported"
+          :error-message="feedbackError"
+          :screenshot-urls="feedbackScreenshotUrls"
+          :screenshot-loading-ids="feedbackScreenshotLoading"
+          :screenshot-errors="feedbackScreenshotErrors"
+          @refresh="refreshFeedback()"
+          @load-screenshot="handleLoadFeedbackScreenshot"
+          @copy-contact="handleCopyFeedbackContact"
         />
 
         <!-- ================================================================ -->

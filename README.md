@@ -267,7 +267,7 @@ make build             # 本地构建：注入 Commit SHA 的 Go 双二进制 + 
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) · [docs/RELEASE-RECEIPT.md](docs/RELEASE-RECEIPT.md) | 生产发布受控闭环、阶段一/二脱敏回执模板与原子回滚说明 |
 | [docs/UPSTREAM-WATCH.md](docs/UPSTREAM-WATCH.md) · [docs/UPSTREAM-CANARY.md](docs/UPSTREAM-CANARY.md) | `yt-dlp` / `Deno` / `yt-dlp/ejs` 6 文件锁同步、每日版本巡检与 12 小时低噪 Canary 探针 |
 | [CHANGELOG.md](CHANGELOG.md) · [SECURITY.md](SECURITY.md) | 面向用户的正式版变更日志、漏洞私密披露政策与安全红线说明 |
-| [docs/RSI-PLAYBOOK.md](docs/RSI-PLAYBOOK.md) | 双环 RSI 演进手册、开源方法实证选型矩阵与提交前失败谱系对抗自检协议（`L1`–`L5`） |
+| [docs/RSI-PLAYBOOK.md](docs/RSI-PLAYBOOK.md) | 双环 RSI 演进手册、开源方法实证选型矩阵与提交前失败谱系对抗自检协议（`L1`–`L6`） |
 | [docs/HISTORY.md](docs/HISTORY.md) | Go 迁移历程、早期架构记录与永久归档快照索引（`archive/php-oracle-final`、`archive/youtube-userscript-final`） |
 
 ---

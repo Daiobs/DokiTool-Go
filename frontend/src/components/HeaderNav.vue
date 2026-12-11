@@ -16,7 +16,7 @@ const props = defineProps({
   latestExtensionVersion: { type: String, default: '' },
 })
 
-const emit = defineEmits(['toggle-theme', 'set-locale', 'open-extension', 'navigate-route'])
+const emit = defineEmits(['toggle-theme', 'set-locale', 'open-extension', 'open-feedback', 'navigate-route'])
 
 const effectiveLatestVersion = computed(
   () => (props.latestExtensionVersion || '').trim() || LATEST_EXTENSION_VERSION,
@@ -98,8 +98,8 @@ const navLinks = computed(() => [
 ])
 
 const labels = {
-  'zh-CN': { brand: '多平台媒体解析', subtitle: '免费 · 免登录 · 无水印', home: '首页', batch: '批量解析', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', menu: '菜单', close: '关闭' },
-  'en': { brand: 'Media Parser', subtitle: 'Free · No Login', home: 'Home', batch: 'Batch', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', menu: 'Menu', close: 'Close' }
+  'zh-CN': { brand: '多平台媒体解析', subtitle: '免费 · 免登录 · 无水印', home: '首页', batch: '批量解析', course: '解析教程', platforms: '支持平台', faq: '常见问题', about: '关于我们', extShort: 'Chrome 扩展', extConnectedShort: '扩展已连接', extFull: 'Chrome 扩展下载', feedback: '问题反馈', menu: '菜单', close: '关闭' },
+  'en': { brand: 'Media Parser', subtitle: 'Free · No Login', home: 'Home', batch: 'Batch', course: 'Tutorial', platforms: 'Platforms', faq: 'FAQ', about: 'About', extShort: 'Chrome Ext', extConnectedShort: 'Ext Connected', extFull: 'Chrome Extension', feedback: 'Feedback', menu: 'Menu', close: 'Close' }
 }
 
 const getLabel = (locale, key) => labels[locale]?.[key] || labels['zh-CN'][key]
@@ -212,6 +212,11 @@ const openExtensionFromMobile = () => {
   emit('open-extension')
 }
 
+const openFeedbackFromMobile = () => {
+  closeMobileMenu()
+  emit('open-feedback')
+}
+
 const EXT_ICON_PATH = 'M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 2c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z'
 
 const handleKeydown = (e) => {
@@ -283,7 +288,7 @@ const handleKeydown = (e) => {
             :title="extensionConnected && extensionVersion ? `DokiTool Extension v${extensionVersion}` : undefined"
             @click="emit('open-extension')"
             :class="[
-              'theme-colors hidden sm:inline-flex items-center justify-center gap-1.5 min-w-[8rem] px-2.5 xl:px-3 py-1.5 rounded-full text-xs font-medium border whitespace-nowrap ux-focus',
+              'theme-colors hidden sm:inline-flex items-center justify-center gap-1.5 sm:min-w-[8rem] lg:min-w-0 xl:min-w-[8rem] px-2 xl:px-3 py-1.5 rounded-full text-xs font-medium border whitespace-nowrap ux-focus',
               isExtensionOutdated
                 ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-400/35 dark:hover:bg-amber-500/25'
                 : extensionConnected
@@ -326,6 +331,30 @@ const handleKeydown = (e) => {
             </select>
             <AppIcon class="fas fa-chevron-down absolute right-2 top-1/2 -translate-y-1/2 text-xs text-slate-400 pointer-events-none"></AppIcon>
           </div>
+
+          <button
+            type="button"
+            data-feedback-trigger="header"
+            @click="emit('open-feedback')"
+            class="header-icon-btn theme-colors w-9 h-9 inline-flex items-center justify-center shrink-0 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-400 ux-focus"
+            :title="locale === 'en' ? 'Report an issue or send feedback' : '问题反馈'"
+            :aria-label="locale === 'en' ? 'Report an issue' : '问题反馈'"
+          >
+            <svg
+              class="w-[18px] h-[18px]"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              <path d="M12 8v4" />
+              <path d="M12 16h.01" />
+            </svg>
+          </button>
 
           <button
             type="button"
@@ -414,6 +443,28 @@ const handleKeydown = (e) => {
             >
               {{ mobileExtOutdatedBadge }}
             </span>
+          </button>
+          <button
+            type="button"
+            data-feedback-trigger="mobile"
+            @click="openFeedbackFromMobile"
+            class="theme-colors w-full flex items-center gap-2 px-4 py-3 text-sm font-medium text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-left ux-focus"
+          >
+            <svg
+              class="w-4 h-4 shrink-0 text-indigo-500 dark:text-indigo-400"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              <path d="M12 8v4" />
+              <path d="M12 16h.01" />
+            </svg>
+            <span>{{ getLabel(locale, 'feedback') }}</span>
           </button>
         </nav>
       </div>
