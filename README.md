@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27.4" />
+  <img src="https://img.shields.io/badge/Go-1.27.5-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27.5" />
   <img src="https://img.shields.io/badge/Vue-3_%2B_Vite-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue 3 + Vite" />
   <img src="https://img.shields.io/badge/Platforms-18_Core_%2B_1000%2B_Long--Tail-ec4899?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/Privacy-Zero--Cookie-16a34a?style=flat-square" alt="Zero-Cookie" />
@@ -75,7 +75,7 @@ flowchart LR
         Caddy["Caddy 显式路径白名单\n(/api/* · /downloads/* · /helper/*)"]
     end
 
-    subgraph Backend["主后端服务 (Go 1.27.4)"]
+    subgraph Backend["主后端服务 (Go 1.27.5)"]
         GoAPI["dokitool serve\n(统一契约 v1.0 · 5 核心准入池 + 缓存 + 熔断)"]
         Deno["零权限 Deno 2.9.9 沙箱\n(yt-dlp/ejs 签名解算)"]
         YTDLP["受锁 yt-dlp 回环网关\n(分舱池: youtube/social/generic)"]
@@ -139,7 +139,7 @@ pip install --no-deps ./tools/dokitool-agent && dokitool-agent --version
 
 ### 4️⃣ 开发者本地全栈启动（6 个标准 `Makefile` 入口）
 
-环境要求：**Go `1.27.4`**（见 `backend/go.mod`）、**Node.js `20+`**（CI 锁定 `24`）、**Python `3.9+`**。首次克隆先执行 `cd frontend && npm ci --ignore-scripts`，之后根目录直接使用 6 个零黑魔法 `Makefile` 命令：
+环境要求：**Go `1.27.5`**（见 `backend/go.mod`）、**Node.js `20+`**（CI 锁定 `24`）、**Python `3.9+`**。首次克隆先执行 `cd frontend && npm ci --ignore-scripts`，之后根目录直接使用 6 个零黑魔法 `Makefile` 命令：
 
 ```bash
 make dev               # 本地并行启动 Go 后端 (127.0.0.1:8081) 与 Vite 前端开发服务器
