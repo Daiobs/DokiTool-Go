@@ -1276,6 +1276,8 @@ func TestShanghaiBilibiliSwitchEndToEndPullAndDouyinIsolation(t *testing.T) {
 			})
 			shUpExec := fakeExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
 				switch req.Policy.Purpose {
+				case "bilibili-view":
+					return fetch.Response{StatusCode: 200, URL: req.URL, Body: biliViewBody}, nil
 				case "bilibili-play":
 					shBiliCalls.Add(1)
 					u, _ := url.Parse(req.URL)
