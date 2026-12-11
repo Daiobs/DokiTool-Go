@@ -46,7 +46,7 @@
 
 ## 🎯 四入口能力矩阵
 
-| 能力维度 | 🌐 纯 Web SPA（零安装） | 🔗 Web SPA + 已连接扩展桥接（`WEB_EXT_*`） | 🧩 Chrome MV3 侧边栏原生（`Offscreen`） | 🤖 Agent CLI & Stdio MCP（`v0.1.19`） |
+| 能力维度 | 🌐 纯 Web SPA（零安装） | 🔗 Web SPA + 已连接扩展桥接（`WEB_EXT_*`） | 🧩 Chrome MV3 侧边栏原生（`Offscreen`） | 🤖 Agent CLI & Stdio MCP（`v0.1.20`） |
 | --- | --- | --- | --- | --- |
 | **安装与依赖** | 打开网页即用 | 网页 + 解压加载 `dokitool-chrome-extension.zip`（按握手 `capabilities` 驱动能力） | 解压加载 `dokitool-chrome-extension.zip`（Chrome/Edge 116+） | Python 3.9+ 标准库（零第三方 `pip` 依赖） |
 | **18 核心平台 + 长尾站点** | 支持（18 核心 + 服务端开启时支持长尾；即梦/豆包纯网页免扩展直下） | 同纯 Web，且自动接管白名单防盗链直下与协同解析 | 支持（18 核心平台隐私防火墙覆盖即梦/Dreamina 与豆包；主动输入/右键同时支持长尾直下） | 支持（受 Key `platforms` 白名单与预算控制） |
