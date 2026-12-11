@@ -1779,7 +1779,7 @@ test("Theme switching CSS invariants: opaque html root, variable-driven root scr
   // 4) HeaderNav fixed-dimension icon buttons & no invalid sm:h-18
   assert.doesNotMatch(headerVue, /\bsm:h-18\b/);
   const fixedHeaderBtns = headerVue.match(/w-9 h-9 inline-flex items-center justify-center shrink-0/g) || [];
-  assert.equal(fixedHeaderBtns.length, 2, "HeaderNav theme toggle and mobile menu buttons must both use fixed square w-9 h-9 flex boxes");
+  assert.equal(fixedHeaderBtns.length, 3, "HeaderNav feedback, theme toggle, and mobile menu buttons must all use fixed square w-9 h-9 flex boxes");
 
   // 5) HeroSection parse button icon has fixed-width w-4 box
   assert.match(heroVue, /inline-flex items-center justify-center w-4 shrink-0/);

@@ -281,6 +281,12 @@ func run(args []string) error {
 	if patrolSnapshotPath != "" {
 		handler.SetPatrolSnapshotPath(patrolSnapshotPath)
 	}
+	feedbackDir := strings.TrimSpace(os.Getenv(api.EnvFeedbackDir))
+	var feedbackStore *api.FeedbackStore
+	if feedbackDir != "" {
+		feedbackStore = api.NewFeedbackStore(feedbackDir, time.Now, log.Printf)
+		handler.SetFeedbackStore(feedbackStore)
+	}
 	handler.Stats().SetRuntimeConfig(api.RuntimeConfigSnapshot{
 		Version:                 version,
 		ShanghaiMode:            shanghaiMode,
@@ -320,6 +326,10 @@ func run(args []string) error {
 	defer stopStatsLog()
 	stopStatsSnap := handler.Stats().StartPeriodicSnapshot(ctx, statsSnapshotPath, api.DefaultStatsSnapshotInterval, log.Printf)
 	defer stopStatsSnap()
+	if feedbackStore != nil {
+		stopFeedbackCleanup := feedbackStore.StartPeriodicCleanup(ctx, api.DefaultFeedbackPruneInterval)
+		defer stopFeedbackCleanup()
+	}
 	if ytHelper != nil {
 		defer func() { _ = ytHelper.Close() }()
 		ytHelper.SetStrictContractValidation(strictContractValidation)

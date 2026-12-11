@@ -1927,15 +1927,16 @@ test("Post-#37: statsTypes & MonitorApp.vue render ytdlp_pools, stale_hits, circ
     await new Promise((r) => setTimeout(r, 25));
     await mounted.flush();
 
-    // Only GET /api/stats and read-only GET /api/monitor/patrol — zero write HTTP methods
-    assert.ok(fetchRequests.length >= 1 && fetchRequests.length <= 2);
+    // Only GET /api/stats and read-only GET /api/monitor/{patrol,feedback} — zero write HTTP methods
+    assert.ok(fetchRequests.length >= 1 && fetchRequests.length <= 3);
     assert.equal(fetchRequests[0].url, "/api/stats?schema_version=1.0");
     assert.ok(
       fetchRequests.every(
         (req) =>
           req.method === "GET" &&
           (req.url === "/api/stats?schema_version=1.0" ||
-            req.url === "/api/monitor/patrol?schema_version=1.0"),
+            req.url === "/api/monitor/patrol?schema_version=1.0" ||
+            req.url === "/api/monitor/feedback?schema_version=1.0"),
       ),
     );
 
@@ -2934,7 +2935,8 @@ test("B1 MonitorApp.vue: renders TikTokRiskCard and ShanghaiTelemetryCard passiv
         (r) =>
           r.method === "GET" &&
           (r.url === "/api/stats?schema_version=1.0" ||
-            r.url === "/api/monitor/patrol?schema_version=1.0"),
+            r.url === "/api/monitor/patrol?schema_version=1.0" ||
+            r.url === "/api/monitor/feedback?schema_version=1.0"),
       ),
       "/monitor must remain passive read-only GET",
     );
@@ -4647,6 +4649,213 @@ test("MonitorApp.vue (Round 2 P1-1 & P2-2): mounted organic view keeps single no
     assert.equal(mounted.textOf(mounted.findByTestId("section-platform-health")[0]).includes("P95 延迟 (全量)"), false);
   } finally {
     mounted.unmount();
+    globalThis.fetch = prevFetch;
+    globalThis.sessionStorage.clear();
+    globalThis.localStorage.clear();
+  }
+});
+
+test("MonitorApp feedback screenshot loading survives concurrent inbox refresh without deadlock while blocking stale writebacks after lock or unmount", async () => {
+  const sampleStats = createRichStatsSnapshot();
+  const feedbackIdA = "fb_20261211120000_aabbccddeeff";
+  const feedbackIdB = "fb_20261211120100_112233445566";
+  const pngBytesA = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+  const pngBytesB = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x02]);
+
+  const makeFeedbackInbox = (ids) => ({
+    enabled: true,
+    retention_days: 30,
+    total: ids.length,
+    with_screenshot: ids.length,
+    used_bytes: ids.length * 1024,
+    max_bytes: 256 * 1024 * 1024,
+    max_items: 500,
+    items: ids.map((id) => ({
+      schema_version: 1,
+      id,
+      created_at: "2026-12-11T12:00:00Z",
+      expires_at: "2027-01-10T12:00:00Z",
+      description: `Feedback ${id}`,
+      contact: "",
+      locale: "zh-CN",
+      page: "home",
+      has_screenshot: true,
+      screenshot: {
+        ext: "png",
+        mime_type: "image/png",
+        width: 64,
+        height: 48,
+        size_bytes: 9,
+        sha256: "a".repeat(64),
+      },
+    })),
+  });
+
+  let activeIds = [feedbackIdA, feedbackIdB];
+  const pendingScreenshots = [];
+  let screenshotRequestCount = 0;
+
+  const prevFetch = globalThis.fetch;
+  globalThis.sessionStorage.clear();
+  globalThis.localStorage.clear();
+  globalThis.sessionStorage.setItem(monitorStorage.OWNER_TOKEN_SESSION_KEY, VALID_OWNER_TOKEN);
+  globalThis.fetch = async (url, init) => {
+    const urlStr = String(url);
+    const auth = init?.headers?.Authorization || "";
+    if (auth !== `Bearer ${VALID_OWNER_TOKEN}`) {
+      return new Response(JSON.stringify({ schema_version: "1.0", code: "UNAUTHORIZED" }), { status: 401 });
+    }
+    if (urlStr.includes("/api/stats")) {
+      return new Response(JSON.stringify({ schema_version: "1.0", code: "OK", data: sampleStats }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (urlStr.includes("/api/monitor/feedback/screenshot")) {
+      screenshotRequestCount += 1;
+      return await new Promise((resolvePromise) => {
+        pendingScreenshots.push({ url: urlStr, resolve: resolvePromise });
+      });
+    }
+    if (urlStr.includes("/api/monitor/feedback")) {
+      return new Response(JSON.stringify({ schema_version: "1.0", code: "OK", data: makeFeedbackInbox(activeIds) }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ code: "NOT_FOUND" }), { status: 404 });
+  };
+
+  const findItemToggleBtn = (mounted, id) => {
+    const items = mounted.findByTestId("feedback-item");
+    const target = items.find((el) => el.props["data-feedback-id"] === id);
+    assert.ok(target, `feedback-item ${id} must exist`);
+    const stack = [target];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node?.props?.["data-testid"] === "feedback-screenshot-toggle-btn") return node;
+      if (Array.isArray(node?.children)) stack.push(...node.children);
+    }
+    return null;
+  };
+
+  const mounted = mountSfcTree(MonitorApp);
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    await mounted.flush();
+
+    // 1. Start loading screenshot for feedbackIdA, then trigger concurrent refreshFeedback()
+    const toggleA1 = findItemToggleBtn(mounted, feedbackIdA);
+    assert.ok(toggleA1);
+    await mounted.fire(toggleA1, "onClick");
+    assert.equal(pendingScreenshots.length, 1);
+    assert.equal(Boolean(findItemToggleBtn(mounted, feedbackIdA).props.disabled), true);
+
+    const refreshBtn = mounted.findByTestId("feedback-refresh-btn")[0];
+    assert.ok(refreshBtn);
+    await mounted.fire(refreshBtn, "onClick");
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+
+    // Resolve the in-flight screenshot AFTER concurrent refreshFeedback() completed
+    pendingScreenshots.shift().resolve(
+      new Response(pngBytesA, { status: 200, headers: { "Content-Type": "image/png" } }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+
+    const toggleA2 = findItemToggleBtn(mounted, feedbackIdA);
+    assert.equal(Boolean(toggleA2.props.disabled), false, "screenshot button must not deadlock disabled after concurrent refresh");
+    assert.match(mounted.textOf(toggleA2), /收起截图/);
+    const imgA = mounted.findByTestId("feedback-screenshot-img")[0];
+    assert.ok(imgA, "screenshot must still render after concurrent inbox refresh");
+    assert.match(imgA.props.src, /^data:image\/png;base64,/);
+
+    // 2. Failed screenshot during concurrent refreshFeedback() must also release loading and allow retry
+    const toggleB1 = findItemToggleBtn(mounted, feedbackIdB);
+    await mounted.fire(toggleB1, "onClick");
+    assert.equal(pendingScreenshots.length, 1);
+    await mounted.fire(mounted.findByTestId("feedback-refresh-btn")[0], "onClick");
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+
+    pendingScreenshots.shift().resolve(
+      new Response(JSON.stringify({ schema_version: "1.0", code: "INTERNAL_ERROR", error: { code: "INTERNAL_ERROR", message: "读取失败" } }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+
+    const toggleB2 = findItemToggleBtn(mounted, feedbackIdB);
+    assert.equal(Boolean(toggleB2.props.disabled), false, "failed screenshot must not stay disabled after concurrent refresh");
+    assert.equal(mounted.findByTestId("feedback-screenshot-error").length, 1);
+
+    // Collapse then re-expand feedbackIdB -> retries cleanly and succeeds
+    await mounted.fire(toggleB2, "onClick");
+    await mounted.fire(findItemToggleBtn(mounted, feedbackIdB), "onClick");
+    assert.equal(pendingScreenshots.length, 1);
+    pendingScreenshots.shift().resolve(
+      new Response(pngBytesB, { status: 200, headers: { "Content-Type": "image/png" } }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+    assert.equal(mounted.findByTestId("feedback-screenshot-img").length, 2);
+
+    // 3. Locking dashboard mid-flight must block stale screenshot writeback even after immediate re-unlock
+    // Refresh inbox to drop feedbackIdA so re-expanding a fresh item triggers a new fetch
+    const feedbackIdC = "fb_20261211120200_fedcba987654";
+    activeIds = [feedbackIdC];
+    await mounted.fire(mounted.findByTestId("feedback-refresh-btn")[0], "onClick");
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+
+    const toggleC = findItemToggleBtn(mounted, feedbackIdC);
+    await mounted.fire(toggleC, "onClick");
+    assert.equal(pendingScreenshots.length, 1);
+    const stalePreLockShot = pendingScreenshots.shift();
+
+    const lockBtn = mounted.findByTestId("monitor-lock-btn")[0];
+    assert.ok(lockBtn);
+    await mounted.fire(lockBtn, "onClick");
+    await mounted.flush();
+    assert.equal(mounted.findByTestId("monitor-unlock-card").length, 1);
+
+    // Re-unlock before the stale pre-lock screenshot resolves
+    const tokenInput = mounted.findByTestId("monitor-token-input")[0];
+    await mounted.setInputValue(tokenInput, VALID_OWNER_TOKEN);
+    const unlockForm = mounted.findByTestId("monitor-unlock-form")[0];
+    await mounted.fire(unlockForm, "onSubmit", { preventDefault() {} });
+    await new Promise((r) => setTimeout(r, 25));
+    await mounted.flush();
+
+    // Now settle the stale pre-lock response: must NOT populate screenshot URL or hang loading
+    stalePreLockShot.resolve(
+      new Response(pngBytesA, { status: 200, headers: { "Content-Type": "image/png" } }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await mounted.flush();
+    assert.equal(mounted.findByTestId("feedback-screenshot-img").length, 0, "stale pre-lock screenshot must not write back after re-unlock");
+    const toggleCAfterUnlock = findItemToggleBtn(mounted, feedbackIdC);
+    assert.equal(Boolean(toggleCAfterUnlock.props.disabled), false);
+
+    // 4. Unmounting mid-flight must safely ignore late screenshot response
+    await mounted.fire(toggleCAfterUnlock, "onClick");
+    assert.equal(pendingScreenshots.length, 1);
+    const preUnmountShot = pendingScreenshots.shift();
+    mounted.unmount();
+    preUnmountShot.resolve(
+      new Response(pngBytesB, { status: 200, headers: { "Content-Type": "image/png" } }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(screenshotRequestCount >= 5);
+  } finally {
+    try {
+      mounted.unmount();
+    } catch {
+      // Already unmounted in assertion #4
+    }
     globalThis.fetch = prevFetch;
     globalThis.sessionStorage.clear();
     globalThis.localStorage.clear();

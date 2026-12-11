@@ -139,4 +139,36 @@ func TestSnapCaddyEdgeTimeoutAnd413ContractParity(t *testing.T) {
 			t.Fatalf("handle @api_error missing %s", required)
 		}
 	}
+
+	// 5. Isolated @feedback_submit keeps 6MiB cap, 30s timeout budget, & matching Unified-v1 413 envelope without loosening @api's 512KiB cap
+	fbBlock := extractCaddyBlock(t, src, "handle @feedback_submit {")
+	if !regexp.MustCompile(`max_size\s+6MiB\b`).MatchString(fbBlock) {
+		t.Fatalf("handle @feedback_submit must bound request_body max_size to 6MiB matching MaxFeedbackRequestBytes")
+	}
+	fbTimeoutMatch := reHeaderTimeout.FindStringSubmatch(fbBlock)
+	if len(fbTimeoutMatch) != 2 {
+		t.Fatalf("handle @feedback_submit missing response_header_timeout")
+	}
+	fbHeaderTimeout, err := time.ParseDuration(fbTimeoutMatch[1])
+	if err != nil {
+		t.Fatalf("parse feedback response_header_timeout %q: %v", fbTimeoutMatch[1], err)
+	}
+	if fbHeaderTimeout < defaultFeedbackReadTimeout || defaultFeedbackReadTimeout >= serverWriteWindow {
+		t.Fatalf("feedback timeout budget drift: caddy=%v goRead=%v serverWrite=%v", fbHeaderTimeout, defaultFeedbackReadTimeout, serverWriteWindow)
+	}
+	fbTooLargeHandler := extractCaddyBlock(t, errBlock, "handle @feedback_too_large {")
+	fbMatch := reRespond.FindStringSubmatch(fbTooLargeHandler)
+	if len(fbMatch) != 2 {
+		t.Fatalf("handle @feedback_too_large must respond with backtick JSON body and status 413, got:\n%s", fbTooLargeHandler)
+	}
+	var fbPayload unified.Object
+	if err := json.Unmarshal([]byte(fbMatch[1]), &fbPayload); err != nil || unified.ValidateEnvelope(fbPayload) != nil {
+		t.Fatalf("edge feedback 413 JSON invalid: %v (raw=%s)", err, fbMatch[1])
+	}
+	wantFbPayload := contractErrorForStatus(http.StatusRequestEntityTooLarge, "请求体超出 6 MiB 限制")
+	wantFbJSON, _ := unified.Encode(wantFbPayload)
+	gotFbJSON, _ := unified.Encode(fbPayload)
+	if string(gotFbJSON) != string(wantFbJSON) {
+		t.Fatalf("edge feedback 413 JSON differs from Go sendError(413):\n got: %s\nwant: %s", gotFbJSON, wantFbJSON)
+	}
 }

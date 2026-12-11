@@ -8,7 +8,8 @@
 # global `servers` block and pass `{client_ip}` instead of `{remote_host}` so
 # all visitors are not collapsed onto the proxy's IP.
 snap.example.com {
-    @api path /api/downloads/tbvideo-result /api/parse /api/resolve /api/platforms /api/short_videos /api/douyin /api/ksjx /api/bilibili /api/xhsjx /api/toutiao /api/youtube/context /api/youtube/finalize /api/tiktok/finalize /api/stats /api/monitor/patrol
+    @api path /api/downloads/tbvideo-result /api/parse /api/resolve /api/platforms /api/short_videos /api/douyin /api/ksjx /api/bilibili /api/xhsjx /api/toutiao /api/youtube/context /api/youtube/finalize /api/tiktok/finalize /api/stats /api/monitor/patrol /api/monitor/feedback /api/monitor/feedback/screenshot
+    @feedback_submit path /api/feedback
     @shanghai path /internal/shanghai/claim /internal/shanghai/result
     @compress not path /internal/shanghai/claim /internal/shanghai/result
     @source path *.php /backend/* /internal/* /ops/* /.git/* /.env*
@@ -76,6 +77,22 @@ snap.example.com {
             transport http {
                 dial_timeout 5s
                 response_header_timeout 180s
+            }
+        }
+    }
+    # Isolated feedback submission path: allows up to 6 MiB multipart/form-data
+    # (5 MiB screenshot + form fields) without loosening @api's 512 KiB limit.
+    handle @feedback_submit {
+        request_body {
+            max_size 6MiB
+        }
+        header >Cache-Control "no-store"
+        reverse_proxy 127.0.0.1:9080 {
+            header_up X-DokiTool-Client-IP {remote_host}
+            header_up X-DokiTool-Edge-Key {env.SNAP_INGRESS_KEY}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 30s
             }
         }
     }
@@ -176,6 +193,16 @@ snap.example.com {
     }
     }
     handle_errors {
+        @feedback_too_large {
+            expression {http.error.status_code} == 413
+            path /api/feedback
+        }
+        handle @feedback_too_large {
+            header Content-Type "application/json; charset=utf-8"
+            header Cache-Control "no-store"
+            header X-Content-Type-Options "nosniff"
+            respond `{"schema_version":"1.0","code":"PAYLOAD_TOO_LARGE","error":{"code":"PAYLOAD_TOO_LARGE","message":"请求体超出 6 MiB 限制"}}` 413
+        }
         @api_too_large {
             expression {http.error.status_code} == 413
             path /api/*

@@ -52,6 +52,7 @@ type Handler struct {
 	youtubeHelper            YouTubeHelper
 	tiktokFinalizer          TikTokFinalizer
 	finalizeReadTimeout      time.Duration
+	feedbackReadTimeout      time.Duration
 	cache                    *parseCache
 	cb                       *circuitBreakerManager
 	reloadMu                 sync.Mutex
@@ -60,6 +61,7 @@ type Handler struct {
 	observers                []RuntimeConfigObserver
 	stats                    *Stats
 	patrolPath               atomic.Pointer[string]
+	feedbackStore            atomic.Pointer[FeedbackStore]
 	strictContractValidation atomic.Bool
 	panicLogf                func(string, ...any)
 }
@@ -97,6 +99,7 @@ func NewWithCacheConfig(c *catalog.Catalog, adapters map[string]Adapter, now fun
 		now:                 now,
 		publicMedia:         media,
 		finalizeReadTimeout: defaultYouTubeFinalizeReadTimeout,
+		feedbackReadTimeout: defaultFeedbackReadTimeout,
 		cache:               cache,
 		cb:                  cb,
 		stats:               stats,
@@ -836,6 +839,8 @@ func contractErrorForStatus(status int, message string) unified.Object {
 		code = "NOT_FOUND"
 	case 405:
 		code = "METHOD_NOT_ALLOWED"
+	case 408:
+		code = "UPSTREAM_TIMEOUT"
 	case 409:
 		code = "SCHEMA_VERSION_MISMATCH"
 	case 410:
@@ -905,6 +910,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case patrolRoute:
 		h.servePatrol(w, r)
+		return
+	case feedbackSubmitRoute:
+		h.serveFeedbackSubmit(w, r)
+		return
+	case feedbackMonitorRoute:
+		if path == feedbackMonitorScreenshotPath {
+			h.serveMonitorFeedbackScreenshot(w, r)
+			return
+		}
+		h.serveMonitorFeedback(w, r)
 		return
 	case telemetry:
 		receiveTBVideoOutcome(w, r, tbvideoLogger)

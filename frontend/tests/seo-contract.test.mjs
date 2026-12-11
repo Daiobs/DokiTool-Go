@@ -83,7 +83,7 @@ test('structured data declares the application without invented reviews or searc
   assert.ok(!app.description.includes('Dailymotion'));
 });
 
-test('crawler files expose all 38 multilingual canonical routes with hreflang and keep APIs/monitor out of the crawl plan', async () => {
+test('crawler files expose all 42 multilingual canonical routes with hreflang and keep APIs/monitor out of the crawl plan', async () => {
   const robots = await readFile(new URL('../public/robots.txt', import.meta.url), 'utf8');
   assert.match(robots, /^User-agent: \*$/m);
   assert.match(robots, /^Allow: \/$/m);
@@ -282,7 +282,7 @@ test('public/llms-full.txt stays deterministically byte-identical to SSOT genera
     `public/llms-full.txt expected rich factual reference size (20-80 KB), got ${byteLen} bytes`,
   );
 
-  // SSOT coverage: product version, extension version/ID/permissions, all 36 routes, all 16 platforms, all 19 unified-v1 error codes
+  // SSOT coverage: product version, extension version/ID/permissions, all 42 routes, all 18 platforms, all 19 unified-v1 error codes
   const productVersion = productVersionRaw.trim();
   assert.match(productVersion, /^\d+\.\d+\.\d+$/, `root VERSION must be semver: ${productVersion}`);
   assert.ok(tracked.includes(`DokiTool \`v${productVersion}\``), 'llms-full.txt must include exact product version from VERSION');
@@ -319,6 +319,16 @@ test('public/llms-full.txt stays deterministically byte-identical to SSOT genera
     false,
     'llms-full.txt must contain zero retired terms or GitHub owner leaks',
   );
+  // Private-repo convergence: zero outdated open-source self-hosted / public agent distribution promises
+  for (const [label, text] of [['llms.txt', await readFile(new URL('../public/llms.txt', import.meta.url), 'utf8')], ['llms-full.txt', tracked]]) {
+    assert.equal(
+      /self-hosted DokiTool Go instance|PEP 517 installable package|distributed alongside the DokiTool project package|distributed inside `tools\/dokitool-agent/i.test(text),
+      false,
+      `${label} must not advertise outdated open-source self-hosted or public dokitool-agent package distribution`,
+    );
+    assert.match(text, /\/api\/feedback/, `${label} must document in-app feedback endpoint and 30-day retention`);
+    assert.match(text, /\/api\/monitor\/feedback/, `${label} must document Owner read-only feedback monitor endpoint`);
+  }
 });
 
 test('public/llms.txt Chrome extension version matches extensionReleaseMeta.json SSOT', async () => {

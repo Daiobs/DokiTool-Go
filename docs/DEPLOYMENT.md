@@ -156,6 +156,9 @@
        --out /var/lib/dokitool-patrol/patrol-snapshot.json
      ```
    - **避免重复放大海外出口限流**：仓库内 `.github/workflows/platform-patrol.yml` 仅保留手动 `workflow_dispatch` 诊断用途，不配置 `schedule` 定时触发，避免与东京宿主机 `dokitool-patrol.timer` 双重请求叠加触发 Instagram/TikTok 429 冷却。
+5. **站内问题反馈受控落盘与 Caddy 联动（可选启用）**：
+   - 在 `dokitool-go.service` 环境中设置 `DOKITOOL_FEEDBACK_DIR=/var/lib/dokitool/feedback`（该路径直接位于 `ops/examples/dokitool-sandbox.conf.example` 已放行的 `ReadWritePaths=/var/lib/dokitool` 内，无需扩大宿主机写权限，也绝不挂载到 `frontend/dist/` 静态目录）。
+   - 同步更新 Caddy 站点配置：在 `@api`（保持 `512KiB` 上限不变）加入 `/api/monitor/feedback` 与 `/api/monitor/feedback/screenshot`，并添加独立的 `handle @feedback_submit`（`path /api/feedback`、`max_size 6MiB`）及对应 `@feedback_too_large` 413 兜底块（详见 `ops/examples/snap.caddy`）；主站与 `/monitor` 严格 CSP 均无需放宽。
 
 ---
 

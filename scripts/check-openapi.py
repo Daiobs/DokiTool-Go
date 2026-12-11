@@ -65,7 +65,10 @@ EXPECTED_CADDY_API_WHITELIST = [
     "/api/tiktok/finalize",
     "/api/stats",
     "/api/monitor/patrol",
+    "/api/monitor/feedback",
+    "/api/monitor/feedback/screenshot",
 ]
+EXPECTED_CADDY_FEEDBACK_WHITELIST = ["/api/feedback"]
 
 ALLOWED_EXAMPLE_STDLIB = {
     "__future__",
@@ -111,7 +114,16 @@ ALLOWED_AGENT_STDLIB = ALLOWED_EXAMPLE_STDLIB | {
     "xml.etree.ElementTree",
 }
 
-EXPECTED_PATHS = {"/api/platforms", "/api/parse", "/api/resolve", "/api/stats", "/api/monitor/patrol"}
+EXPECTED_PATHS = {
+    "/api/platforms",
+    "/api/parse",
+    "/api/resolve",
+    "/api/stats",
+    "/api/monitor/patrol",
+    "/api/feedback",
+    "/api/monitor/feedback",
+    "/api/monitor/feedback/screenshot",
+}
 EXPECTED_HISTOGRAM_BUCKETS = [
     "<=10", "<=50", "<=100", "<=250", "<=500",
     "<=1000", "<=2500", "<=5000", "<=10000", "<=30000", "+Inf",
@@ -396,21 +408,31 @@ def check_openapi_structure(
         },
         "/api/stats": {("schema_version", False)},
         "/api/monitor/patrol": {("schema_version", False)},
+        "/api/feedback": {("schema_version", True)},
+        "/api/monitor/feedback": {("schema_version", False), ("limit", False)},
+        "/api/monitor/feedback/screenshot": {("schema_version", False), ("id", True)},
     }
     common_statuses = {"200", "400", "401", "405", "409", "429", "500"}
     parse_extra_statuses = {"403", "404", "502", "503", "504"}
+    owner_only_paths = {"/api/stats", "/api/monitor/patrol", "/api/monitor/feedback", "/api/monitor/feedback/screenshot"}
 
     for path_name, path_item in paths.items():
-        require(set(path_item.keys()) == {"get"}, f"{path_name} must expose GET only in public OpenAPI")
-        op = path_item["get"]
+        if path_name == "/api/feedback":
+            require(set(path_item.keys()) == {"post"}, f"{path_name} must expose POST only in OpenAPI")
+            op = path_item["post"]
+        else:
+            require(set(path_item.keys()) == {"get"}, f"{path_name} must expose GET only in public OpenAPI")
+            op = path_item["get"]
         op_id = op.get("operationId")
         require(isinstance(op_id, str) and op_id and op_id not in operation_ids, f"Invalid/duplicate operationId on {path_name}")
         operation_ids.add(op_id)
 
         # Security requirement check
         sec = op.get("security")
-        if path_name in {"/api/stats", "/api/monitor/patrol"}:
+        if path_name in owner_only_paths:
             require(sec == [{"BearerAuth": []}], f"{path_name} must strictly require BearerAuth without anonymous fallback")
+        elif path_name == "/api/feedback":
+            require(sec == [{}], f"{path_name} must declare public anonymous submission security ([{{}}])")
         else:
             require(
                 isinstance(sec, list) and {} in sec and {"BearerAuth": []} in sec,
@@ -431,7 +453,11 @@ def check_openapi_structure(
         responses = op.get("responses") or {}
         if path_name in {"/api/parse", "/api/resolve"}:
             expected_codes = common_statuses | parse_extra_statuses
-        elif path_name in {"/api/stats", "/api/monitor/patrol"}:
+        elif path_name == "/api/feedback":
+            expected_codes = {"201", "400", "401", "403", "405", "408", "409", "413", "415", "429", "500", "503"}
+        elif path_name == "/api/monitor/feedback/screenshot":
+            expected_codes = common_statuses | {"403", "404"}
+        elif path_name in owner_only_paths:
             expected_codes = common_statuses | {"403"}
         else:
             expected_codes = common_statuses
@@ -443,7 +469,7 @@ def check_openapi_structure(
             responses["401"].get("$ref") == "#/components/responses/UnauthorizedFailure",
             f"{path_name} 401 must reference UnauthorizedFailure",
         )
-        if path_name in {"/api/stats", "/api/monitor/patrol"}:
+        if path_name in owner_only_paths or path_name == "/api/feedback":
             require(
                 responses["403"].get("$ref") == "#/components/responses/ForbiddenFailure",
                 f"{path_name} 403 must reference ForbiddenFailure",
@@ -1040,6 +1066,8 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
     catalog_val = make_validator("CatalogSuccess")
     stats_val = make_validator("StatsSuccess")
     patrol_val = make_validator("PatrolSuccess")
+    feedback_submit_val = make_validator("FeedbackSubmitSuccess")
+    feedback_inbox_val = make_validator("FeedbackInboxSuccess")
     unauth_val = make_validator("UnauthorizedErrorResponse")
     ratelimit_val = make_validator("RateLimitedErrorResponse")
 
@@ -1615,7 +1643,71 @@ def check_with_jsonschema(spec: dict, require_installed: bool = True) -> dict:
         "data": {**sample_patrol_data, "snapshot_path": "/var/lib/dokitool/patrol.json"},
     }))), "Unknown snapshot_path field in PatrolSnapshot must be rejected")
 
-    return {"enabled": True, "validated_fixtures": len(fixture_files) + 34 + validate_doc_json_blocks(
+    # Positive & negative checks for /api/feedback and /api/monitor/feedback envelopes
+    require(not list(feedback_submit_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            "id": "fb_20261211100000_0123456789ab",
+            "created_at": "2026-12-11T10:00:00Z",
+            "expires_at": "2027-01-10T10:00:00Z",
+            "retention_days": 30,
+            "has_screenshot": True,
+        },
+    })), "Valid /api/feedback receipt rejected")
+    require(bool(list(feedback_submit_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {
+            "id": "../bad-id",
+            "created_at": "2026-12-11T10:00:00Z",
+            "expires_at": "2027-01-10T10:00:00Z",
+            "retention_days": 30,
+            "has_screenshot": False,
+        },
+    }))), "Invalid feedback ID pattern must be rejected")
+    sample_feedback_inbox = {
+        "enabled": True,
+        "retention_days": 30,
+        "total": 1,
+        "with_screenshot": 1,
+        "used_bytes": 12345,
+        "max_bytes": 268435456,
+        "max_items": 500,
+        "items": [
+            {
+                "schema_version": 1,
+                "id": "fb_20261211100000_0123456789ab",
+                "created_at": "2026-12-11T10:00:00Z",
+                "expires_at": "2027-01-10T10:00:00Z",
+                "description": "Douyin album download button did not respond on mobile.",
+                "contact": "user@example.test",
+                "locale": "zh-CN",
+                "page": "home",
+                "has_screenshot": True,
+                "screenshot": {
+                    "ext": "png",
+                    "mime_type": "image/png",
+                    "width": 1080,
+                    "height": 1920,
+                    "size_bytes": 12000,
+                    "sha256": "a" * 64,
+                },
+            }
+        ],
+    }
+    require(not list(feedback_inbox_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": sample_feedback_inbox,
+    })), "Valid /api/monitor/feedback payload rejected")
+    require(bool(list(feedback_inbox_val.iter_errors({
+        "schema_version": "1.0",
+        "code": "OK",
+        "data": {**sample_feedback_inbox, "storage_dir": "/var/lib/dokitool/feedback"},
+    }))), "Unknown storage_dir field in FeedbackInboxSnapshot must be rejected")
+
+    return {"enabled": True, "validated_fixtures": len(fixture_files) + 38 + validate_doc_json_blocks(
         success_val, failure_val, catalog_val, stats_val, unauth_val, ratelimit_val
     )}
 
@@ -1750,9 +1842,16 @@ def check_caddy_whitelist() -> int:
         api_paths == EXPECTED_CADDY_API_WHITELIST,
         f"ops/examples/snap.caddy @api whitelist mismatch: got {api_paths}, expected {EXPECTED_CADDY_API_WHITELIST}",
     )
+    fb_match = re.search(r"(?m)^\s*@feedback_submit\s+path\s+(.+?)\s*$", caddy)
+    require(fb_match is not None, "ops/examples/snap.caddy must declare '@feedback_submit path /api/feedback'")
+    fb_paths = fb_match.group(1).split()
     require(
-        EXPECTED_PATHS <= set(api_paths),
-        "Every documented OpenAPI path must be included in ops/examples/snap.caddy @api whitelist",
+        fb_paths == EXPECTED_CADDY_FEEDBACK_WHITELIST,
+        f"ops/examples/snap.caddy @feedback_submit mismatch: got {fb_paths}, expected {EXPECTED_CADDY_FEEDBACK_WHITELIST}",
+    )
+    require(
+        EXPECTED_PATHS <= (set(api_paths) | set(fb_paths)),
+        "Every documented OpenAPI path must be included in ops/examples/snap.caddy @api or @feedback_submit whitelist",
     )
     require(
         "# Preserve ordering: Caddy otherwise sorts handle before route." in caddy,
@@ -1839,6 +1938,7 @@ def check_caddy_whitelist() -> int:
     idx_access = caddy.find("import /etc/caddy/snap-access.caddy")
     idx_healthz = caddy.find("handle /healthz {")
     idx_api = caddy.find("handle @api {")
+    idx_feedback = caddy.find("handle @feedback_submit {")
     idx_catchall = caddy.find("handle /api/* {")
     idx_source = caddy.find("handle @source {")
     idx_llms = caddy.find("handle /llms.txt {")
@@ -1848,8 +1948,15 @@ def check_caddy_whitelist() -> int:
     idx_static_handle = caddy.find("\n    handle {", idx_monitor)
     idx_real_404 = caddy.find("respond 404", idx_static_handle) if idx_static_handle > 0 else -1
     require(
-        0 < idx_access < idx_healthz < idx_api < idx_catchall < idx_source < idx_llms < idx_llms_full < idx_share < idx_monitor < idx_static_handle < idx_real_404,
-        "ops/examples/snap.caddy handle blocks must order snap-access -> /healthz -> @api -> /api/* 404 -> @source -> /llms.txt -> /llms-full.txt -> share -> @monitor -> static real-404",
+        0 < idx_access < idx_healthz < idx_api < idx_feedback < idx_catchall < idx_source < idx_llms < idx_llms_full < idx_share < idx_monitor < idx_static_handle < idx_real_404,
+        "ops/examples/snap.caddy handle blocks must order snap-access -> /healthz -> @api -> @feedback_submit -> /api/* 404 -> @source -> /llms.txt -> /llms-full.txt -> share -> @monitor -> static real-404",
+    )
+    fb_block = caddy[idx_feedback:idx_catchall]
+    require(
+        "max_size 6MiB" in fb_block
+        and 'header >Cache-Control "no-store"' in fb_block
+        and "reverse_proxy 127.0.0.1:9080" in fb_block,
+        "ops/examples/snap.caddy handle @feedback_submit must enforce max_size 6MiB, no-store, and loopback proxy",
     )
     llms_full_block = caddy[idx_llms_full:idx_share]
     require(
