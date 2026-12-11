@@ -52,6 +52,7 @@ type Handler struct {
 	youtubeHelper            YouTubeHelper
 	tiktokFinalizer          TikTokFinalizer
 	finalizeReadTimeout      time.Duration
+	feedbackReadTimeout      time.Duration
 	cache                    *parseCache
 	cb                       *circuitBreakerManager
 	reloadMu                 sync.Mutex
@@ -98,6 +99,7 @@ func NewWithCacheConfig(c *catalog.Catalog, adapters map[string]Adapter, now fun
 		now:                 now,
 		publicMedia:         media,
 		finalizeReadTimeout: defaultYouTubeFinalizeReadTimeout,
+		feedbackReadTimeout: defaultFeedbackReadTimeout,
 		cache:               cache,
 		cb:                  cb,
 		stats:               stats,
@@ -837,6 +839,8 @@ func contractErrorForStatus(status int, message string) unified.Object {
 		code = "NOT_FOUND"
 	case 405:
 		code = "METHOD_NOT_ALLOWED"
+	case 408:
+		code = "UPSTREAM_TIMEOUT"
 	case 409:
 		code = "SCHEMA_VERSION_MISMATCH"
 	case 410:

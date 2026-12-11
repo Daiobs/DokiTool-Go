@@ -1,16 +1,22 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -710,4 +716,287 @@ func mustSanitizeTestImage(t *testing.T, raw []byte) *sanitizedFeedbackImage {
 		t.Fatalf("SanitizeFeedbackScreenshot: %v", err)
 	}
 	return &img
+}
+
+func buildMultipartFeedbackPayload(t *testing.T, fields map[string]string, fileField, fileName string, fileBytes []byte) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatalf("WriteField %s: %v", k, err)
+		}
+	}
+	if fileField != "" {
+		fw, err := mw.CreateFormFile(fileField, fileName)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := fw.Write(fileBytes); err != nil {
+			t.Fatalf("write file bytes: %v", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+func TestFeedbackPerRouteReadTimeoutAnd408Classification(t *testing.T) {
+	// 1. Real http.Server with a tight global ReadTimeout (80ms) proves:
+	//    - A slow valid multipart upload (240ms > 80ms) to POST /api/feedback succeeds (201)
+	//      because serveFeedbackSubmit extends only its per-route read deadline after admission.
+	//    - Keep-alive connection reuse works cleanly after the successful upload.
+	//    - Another route on the exact same http.Server still hits the untouched 80ms ReadTimeout.
+	t.Run("slow_valid_upload_exceeds_global_read_timeout_and_preserves_keepalive", func(t *testing.T) {
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		h, entry, _, _ := newTestFeedbackServer(t, dir, &now, &clockMu)
+		h.feedbackReadTimeout = 1500 * time.Millisecond
+
+		globalReadTimedOut := make(chan bool, 1)
+		rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/__probe-global-read-timeout" {
+				_, err := io.ReadAll(r.Body)
+				globalReadTimedOut <- isRequestBodyTimeoutError(err)
+				if err != nil {
+					w.Header().Set("Connection", "close")
+					w.WriteHeader(http.StatusRequestTimeout)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			entry.ServeHTTP(w, r)
+		})
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv := &http.Server{
+			Handler:           rootHandler,
+			ReadHeaderTimeout: 2 * time.Second,
+			ReadTimeout:       80 * time.Millisecond,
+			WriteTimeout:      5 * time.Second,
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		})
+
+		// First prove the server's global 80ms ReadTimeout really fires on non-feedback routes.
+		probeConn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial probe: %v", err)
+		}
+		_, _ = fmt.Fprintf(probeConn, "POST /__probe-global-read-timeout HTTP/1.1\r\nHost: %s\r\nContent-Length: 2048\r\n\r\nhello", ln.Addr().String())
+		select {
+		case timedOut := <-globalReadTimedOut:
+			if !timedOut {
+				t.Fatal("expected non-feedback route to hit global 80ms http.Server.ReadTimeout")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for non-feedback global ReadTimeout check")
+		}
+		_ = probeConn.Close()
+
+		// Now trickle a valid multipart PNG upload over 240ms (> 80ms global ReadTimeout).
+		pngWithExif := makeTestPNGWithMetadata(t, 40, 30, "SLOW_UPLOAD_EXIF_SECRET")
+		bodyBytes, contentType := buildMultipartFeedbackPayload(t, map[string]string{
+			"description": "弱网分片上传截图应正常成功且保留 keep-alive。",
+			"locale":      "zh-CN",
+			"page":        "home",
+		}, "screenshot", "slow.png", pngWithExif)
+
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial feedback: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+
+		header := fmt.Sprintf(
+			"POST /api/feedback?schema_version=1.0 HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n",
+			ln.Addr().String(), contentType, len(bodyBytes),
+		)
+		if _, err := conn.Write([]byte(header)); err != nil {
+			t.Fatalf("write header: %v", err)
+		}
+		chunks := 4
+		chunkSize := (len(bodyBytes) + chunks - 1) / chunks
+		for i := 0; i < len(bodyBytes); i += chunkSize {
+			end := min(i+chunkSize, len(bodyBytes))
+			if i > 0 {
+				time.Sleep(65 * time.Millisecond)
+			}
+			if _, err := conn.Write(bodyBytes[i:end]); err != nil {
+				t.Fatalf("write body chunk: %v", err)
+			}
+		}
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+		if err != nil {
+			t.Fatalf("ReadResponse 1: %v", err)
+		}
+		rawResp, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("slow valid upload status=%d want 201 body=%s", resp.StatusCode, string(rawResp))
+		}
+		decoded, err := unified.Decode(rawResp)
+		if err != nil {
+			t.Fatalf("decode 201 receipt: err=%v body=%s", err, string(rawResp))
+		}
+		dataObj := unified.Map(decoded["data"])
+		recID := unified.Str(dataObj["id"])
+		if unified.Str(decoded["code"]) != "OK" || unified.Str(decoded["schema_version"]) != unified.SchemaVersion || !isValidFeedbackID(recID) {
+			t.Fatalf("unexpected 201 receipt: %s", string(rawResp))
+		}
+		if hasShot, _ := dataObj["has_screenshot"].(bool); !hasShot {
+			t.Fatalf("expected has_screenshot=true in 201 receipt: %s", string(rawResp))
+		}
+		savedImg, err := os.ReadFile(filepath.Join(dir, "images", recID+".png"))
+		if err != nil {
+			t.Fatalf("read saved slow-uploaded screenshot: %v", err)
+		}
+		if bytes.Contains(savedImg, []byte("SLOW_UPLOAD_EXIF_SECRET")) {
+			t.Fatal("EXIF metadata leaked into saved PNG after slow upload")
+		}
+
+		// Reuse the same HTTP/1.1 keep-alive connection for GET /healthz to prove deadline reset.
+		if _, err := fmt.Fprintf(conn, "GET /healthz HTTP/1.1\r\nHost: %s\r\n\r\n", ln.Addr().String()); err != nil {
+			t.Fatalf("write keep-alive healthz: %v", err)
+		}
+		resp2, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("ReadResponse keep-alive healthz: %v", err)
+		}
+		_, _ = io.ReadAll(resp2.Body)
+		_ = resp2.Body.Close()
+		if resp2.StatusCode != http.StatusOK {
+			t.Fatalf("keep-alive healthz status=%d want 200", resp2.StatusCode)
+		}
+	})
+
+	// 2. Real http.Server proves stalled upload past per-route feedbackReadTimeout returns
+	//    HTTP 408 (UPSTREAM_TIMEOUT, retryable=true, Connection: close) instead of 400,
+	//    while a non-timeout premature EOF still returns HTTP 400 (INVALID_INPUT).
+	t.Run("stalled_upload_returns_408_and_closes_http1_while_eof_returns_400", func(t *testing.T) {
+		dir := t.TempDir()
+		now := time.Date(2026, 12, 11, 12, 5, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		h, entry, _, _ := newTestFeedbackServer(t, dir, &now, &clockMu)
+		h.feedbackReadTimeout = 120 * time.Millisecond
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		srv := &http.Server{
+			Handler:           entry,
+			ReadHeaderTimeout: 2 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			WriteTimeout:      5 * time.Second,
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		})
+
+		// Case A: Client sends partial multipart body and stalls past 120ms -> 408 UPSTREAM_TIMEOUT + Connection: close
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial stall: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+		partial := "--stalledboundary\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\npartial text"
+		reqHeader := fmt.Sprintf(
+			"POST /api/feedback?schema_version=1.0 HTTP/1.1\r\nHost: %s\r\nContent-Type: multipart/form-data; boundary=stalledboundary\r\nContent-Length: 4096\r\n\r\n%s",
+			ln.Addr().String(), partial,
+		)
+		start := time.Now()
+		if _, err := conn.Write([]byte(reqHeader)); err != nil {
+			t.Fatalf("write stalled request: %v", err)
+		}
+
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+		if err != nil {
+			t.Fatalf("ReadResponse 408: %v", err)
+		}
+		raw408, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		elapsed := time.Since(start)
+		if resp.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("stalled upload status=%d want 408 body=%s (elapsed=%v)", resp.StatusCode, string(raw408), elapsed)
+		}
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("expected 408 promptly around 120ms, took %v", elapsed)
+		}
+		if !resp.Close && !strings.EqualFold(resp.Header.Get("Connection"), "close") {
+			t.Fatalf("expected HTTP/1.1 408 to close connection, got headers=%v", resp.Header)
+		}
+		decoded408, err := unified.Decode(raw408)
+		if err != nil {
+			t.Fatalf("decode 408 envelope: %v body=%s", err, string(raw408))
+		}
+		if err := unified.ValidateEnvelope(decoded408); err != nil {
+			t.Fatalf("408 envelope failed Unified-v1 validation: %v body=%s", err, string(raw408))
+		}
+		if unified.Str(decoded408["code"]) != "UPSTREAM_TIMEOUT" {
+			t.Fatalf("408 code=%q want UPSTREAM_TIMEOUT", unified.Str(decoded408["code"]))
+		}
+		errObj := unified.Map(decoded408["error"])
+		if retryable, _ := errObj["retryable"].(bool); !retryable {
+			t.Fatalf("408 error.retryable=%v want true", errObj["retryable"])
+		}
+		if !strings.Contains(unified.Str(errObj["message"]), "上传超时") {
+			t.Fatalf("408 message=%q should explain upload timeout", unified.Str(errObj["message"]))
+		}
+		// Server must close the HTTP/1.1 socket promptly rather than blocking to drain unread bytes.
+		var tail [1]byte
+		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if n, readErr := br.Read(tail[:]); n != 0 || !errors.Is(readErr, io.EOF) {
+			t.Fatalf("expected server to close HTTP/1.1 socket after 408, got n=%d err=%v", n, readErr)
+		}
+
+		// Case B: Client sends malformed truncated multipart and closes write-half immediately (EOF, NOT timeout) -> 400 INVALID_INPUT + Connection: close
+		eofConn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial eof: %v", err)
+		}
+		defer eofConn.Close()
+		_ = eofConn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := eofConn.Write([]byte(reqHeader)); err != nil {
+			t.Fatalf("write eof request: %v", err)
+		}
+		if tcpConn, ok := eofConn.(*net.TCPConn); ok {
+			_ = tcpConn.CloseWrite()
+		}
+		respEOF, err := http.ReadResponse(bufio.NewReader(eofConn), &http.Request{Method: http.MethodPost})
+		if err != nil {
+			t.Fatalf("ReadResponse 400 EOF: %v", err)
+		}
+		raw400, _ := io.ReadAll(respEOF.Body)
+		_ = respEOF.Body.Close()
+		if respEOF.StatusCode != http.StatusBadRequest {
+			t.Fatalf("truncated EOF status=%d want 400 body=%s", respEOF.StatusCode, string(raw400))
+		}
+		if !respEOF.Close && !strings.EqualFold(respEOF.Header.Get("Connection"), "close") {
+			t.Fatalf("expected HTTP/1.1 400 malformed body to set Connection: close")
+		}
+		decoded400, err := unified.Decode(raw400)
+		if err != nil || unified.ValidateEnvelope(decoded400) != nil || unified.Str(decoded400["code"]) != "INVALID_INPUT" {
+			t.Fatalf("unexpected 400 EOF envelope: err=%v body=%s", err, string(raw400))
+		}
+	})
 }

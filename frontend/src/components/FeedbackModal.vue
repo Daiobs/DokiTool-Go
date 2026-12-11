@@ -82,6 +82,7 @@ const copy = computed(() => {
       errContactTooLong: `Contact must be ${MAX_CONTACT_LEN} characters or fewer.`,
       errFileType: "Only JPG, PNG, and WebP images are supported.",
       errFileSize: "Screenshot must be 5 MB or smaller.",
+      errTimeout: "Upload timed out. Please check your connection or try a smaller screenshot.",
       errNetwork: "Network error while sending feedback. Please check your connection and try again.",
       errServiceDisabled: "In-app feedback storage is currently unavailable on this server.",
       errGeneric: "Failed to submit feedback. Please try again later.",
@@ -116,6 +117,7 @@ const copy = computed(() => {
     errContactTooLong: `联系方式不能超过 ${MAX_CONTACT_LEN} 个字符。`,
     errFileType: "仅支持上传 JPG、PNG 或 WebP 格式的图片。",
     errFileSize: "单张截图不能超过 5 MB。",
+    errTimeout: "上传超时，请检查网络连接或压缩截图后重试。",
     errNetwork: "网络请求失败，请检查网络连接后重试。",
     errServiceDisabled: "当前站点暂未启用问题反馈存储，请稍后再试。",
     errGeneric: "提交失败，请稍后重试。",
@@ -307,6 +309,14 @@ async function handleSubmit() {
     }
     if (resp.status === 413) {
       errorMessage.value = copy.value.errFileSize;
+      return;
+    }
+    if (resp.status === 408 || resp.status === 504) {
+      const serverMsg = (payload as { error?: { message?: unknown } } | null)?.error?.message;
+      errorMessage.value =
+        !isEn.value && typeof serverMsg === "string" && serverMsg
+          ? serverMsg
+          : copy.value.errTimeout;
       return;
     }
     if (resp.status === 503) {

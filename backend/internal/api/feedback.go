@@ -1,14 +1,18 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Brilliant666/DokiTool-Go/backend/internal/unified"
@@ -22,6 +26,12 @@ const (
 	minFeedbackDescriptionRunes = 5
 	maxFeedbackDescriptionRunes = 2000
 	maxFeedbackContactRunes     = 160
+
+	// Per-route bounded read window for multipart screenshot uploads (<= 6 MiB)
+	// after passing the isolated anti-spam admission pool; keeps global
+	// http.Server.ReadTimeout (15s) intact for all other routes and aligns with
+	// ops/examples/snap.caddy's 30s @feedback_submit response_header_timeout.
+	defaultFeedbackReadTimeout = 30 * time.Second
 )
 
 var feedbackSafePageRe = regexp.MustCompile(`^(?:home|batch|extension|platform|/[a-z0-9/_-]{0,63})$`)
@@ -40,6 +50,24 @@ func (h *Handler) FeedbackStore() *FeedbackStore {
 		return nil
 	}
 	return h.feedbackStore.Load()
+}
+
+func (h *Handler) feedbackSubmitReadTimeout() time.Duration {
+	if h != nil && h.feedbackReadTimeout > 0 {
+		return h.feedbackReadTimeout
+	}
+	return defaultFeedbackReadTimeout
+}
+
+func isRequestBodyTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func isMultipartFormContentType(raw string) bool {
@@ -141,17 +169,41 @@ func (h *Handler) serveFeedbackSubmit(w http.ResponseWriter, r *http.Request) {
 		sendError(w, http.StatusServiceUnavailable, "当前站点暂未启用问题反馈存储")
 		return
 	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, MaxFeedbackRequestBytes)
-	if err := r.ParseMultipartForm(MaxFeedbackRequestBytes); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			sendError(w, http.StatusRequestEntityTooLarge, "请求体超出 6 MiB 限制")
-			return
+	if r.Body == nil {
+		if r.ProtoMajor == 1 {
+			r.Close = true
+			w.Header().Set("Connection", "close")
 		}
 		sendError(w, http.StatusBadRequest, "反馈表单格式无效，请检查后重试")
 		return
 	}
+
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(h.feedbackSubmitReadTimeout()))
+
+	r.Body = http.MaxBytesReader(w, r.Body, MaxFeedbackRequestBytes)
+	if err := r.ParseMultipartForm(MaxFeedbackRequestBytes); err != nil {
+		// Never leave an HTTP/1.1 connection open to drain an incomplete/timed-out
+		// multipart upload; avoid closing shared HTTP/2 connections.
+		if r.ProtoMajor == 1 {
+			r.Close = true
+			w.Header().Set("Connection", "close")
+		}
+		var maxErr *http.MaxBytesError
+		switch {
+		case errors.As(err, &maxErr):
+			sendError(w, http.StatusRequestEntityTooLarge, "请求体超出 6 MiB 限制")
+		case isRequestBodyTimeoutError(err):
+			sendError(w, http.StatusRequestTimeout, "反馈内容或截图上传超时，请检查网络后重试")
+		default:
+			sendError(w, http.StatusBadRequest, "反馈表单格式无效，请检查后重试")
+		}
+		if r.ProtoMajor == 1 {
+			_ = controller.SetReadDeadline(time.Now())
+		}
+		return
+	}
+	_ = controller.SetReadDeadline(time.Time{})
 	defer func() {
 		if r.MultipartForm != nil {
 			_ = r.MultipartForm.RemoveAll()

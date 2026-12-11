@@ -454,7 +454,7 @@ def check_openapi_structure(
         if path_name in {"/api/parse", "/api/resolve"}:
             expected_codes = common_statuses | parse_extra_statuses
         elif path_name == "/api/feedback":
-            expected_codes = {"201", "400", "401", "403", "405", "409", "413", "415", "429", "500", "503"}
+            expected_codes = {"201", "400", "401", "403", "405", "408", "409", "413", "415", "429", "500", "503"}
         elif path_name == "/api/monitor/feedback/screenshot":
             expected_codes = common_statuses | {"403", "404"}
         elif path_name in owner_only_paths:

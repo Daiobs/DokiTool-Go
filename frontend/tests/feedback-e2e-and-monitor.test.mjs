@@ -348,6 +348,27 @@ test("FeedbackModal: client validation, EXIF-notice privacy copy, multipart subm
     assert.match(textOf(err429), /120 秒/);
     assert.equal(descEl.value, "抖音图集在手机浏览器保存失败。");
 
+    // 5b. Test HTTP 408 upload timeout -> shows timeout copy and preserves typed text & screenshot preview
+    nextResponseFactory = () =>
+      new Response(
+        JSON.stringify({
+          schema_version: "1.0",
+          code: "UPSTREAM_TIMEOUT",
+          error: {
+            code: "UPSTREAM_TIMEOUT",
+            message: "反馈内容或截图上传超时，请检查网络后重试",
+            retryable: true,
+          },
+        }),
+        { status: 408, headers: { "Content-Type": "application/json" } },
+      );
+    await formEl.listeners.submit({ preventDefault() {} });
+    await nextTick();
+    const err408 = findAll(root, (n) => n.props["data-testid"] === "feedback-error-banner")[0];
+    assert.match(textOf(err408), /上传超时/);
+    assert.equal(descEl.value, "抖音图集在手机浏览器保存失败。");
+    assert.equal(findAll(root, (n) => n.props["data-testid"] === "feedback-preview-img").length, 1);
+
     // 6. Retry -> 201 Created -> verifies multipart FormData, credentials: omit, receipt ID, and revokes preview URL
     nextResponseFactory = () =>
       new Response(
@@ -367,15 +388,15 @@ test("FeedbackModal: client validation, EXIF-notice privacy copy, multipart subm
     await formEl.listeners.submit({ preventDefault() {} });
     await nextTick();
 
-    assert.equal(fetchCalls.length, 2);
-    assert.equal(fetchCalls[1].url, "/api/feedback?schema_version=1.0");
-    assert.equal(fetchCalls[1].init.method, "POST");
-    assert.equal(fetchCalls[1].init.credentials, "omit");
-    assert.ok(fetchCalls[1].init.body instanceof FormData);
-    assert.equal(fetchCalls[1].init.body.get("description"), "抖音图集在手机浏览器保存失败。");
-    assert.equal(fetchCalls[1].init.body.get("contact"), "tester@example.test");
-    assert.equal(fetchCalls[1].init.body.get("page"), "home");
-    assert.ok(fetchCalls[1].init.body.get("screenshot") instanceof File);
+    assert.equal(fetchCalls.length, 3);
+    assert.equal(fetchCalls[2].url, "/api/feedback?schema_version=1.0");
+    assert.equal(fetchCalls[2].init.method, "POST");
+    assert.equal(fetchCalls[2].init.credentials, "omit");
+    assert.ok(fetchCalls[2].init.body instanceof FormData);
+    assert.equal(fetchCalls[2].init.body.get("description"), "抖音图集在手机浏览器保存失败。");
+    assert.equal(fetchCalls[2].init.body.get("contact"), "tester@example.test");
+    assert.equal(fetchCalls[2].init.body.get("page"), "home");
+    assert.ok(fetchCalls[2].init.body.get("screenshot") instanceof File);
 
     const receiptId = findAll(root, (n) => n.props["data-testid"] === "feedback-receipt-id")[0];
     assert.equal(textOf(receiptId), "fb_20261211103000_aabbccddeeff");

@@ -93,6 +93,7 @@ const feedbackScreenshotUrls = ref<Record<string, string>>({});
 const feedbackScreenshotLoading = ref<Record<string, boolean>>({});
 const feedbackScreenshotErrors = ref<Record<string, string>>({});
 let feedbackGeneration = 0;
+let feedbackSessionGeneration = 0;
 
 // Owner unlock form state (never persisted until 200 OK)
 let activeToken = "";
@@ -228,6 +229,7 @@ function lockDashboard(reasonError = "") {
   fetchGeneration += 1;
   patrolGeneration += 1;
   feedbackGeneration += 1;
+  feedbackSessionGeneration += 1;
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   clearStoredOwnerToken();
@@ -262,12 +264,24 @@ function lockDashboard(reasonError = "") {
 async function refreshFeedback() {
   if (!activeToken) return;
   const myGen = ++feedbackGeneration;
+  const mySessionGen = feedbackSessionGeneration;
   feedbackLoading.value = true;
   try {
     const res = await fetchSameOriginOwnerFeedback(activeToken);
-    if (myGen !== feedbackGeneration) return;
+    if (myGen !== feedbackGeneration || mySessionGen !== feedbackSessionGeneration) return;
     if (res.ok) {
       feedbackInbox.value = res.inbox;
+      const activeIds = new Set(res.inbox.items.map((item) => item.id));
+      const nextUrls: Record<string, string> = {};
+      for (const [id, url] of Object.entries(feedbackScreenshotUrls.value)) {
+        if (activeIds.has(id)) nextUrls[id] = url;
+      }
+      feedbackScreenshotUrls.value = nextUrls;
+      const nextErrors: Record<string, string> = {};
+      for (const [id, msg] of Object.entries(feedbackScreenshotErrors.value)) {
+        if (activeIds.has(id)) nextErrors[id] = msg;
+      }
+      feedbackScreenshotErrors.value = nextErrors;
       feedbackUnsupported.value = false;
       feedbackError.value = "";
       return;
@@ -292,20 +306,27 @@ async function handleLoadFeedbackScreenshot(id: string) {
   if (!activeToken || feedbackScreenshotUrls.value[id] || feedbackScreenshotLoading.value[id]) {
     return;
   }
-  const myGen = feedbackGeneration;
+  const token = activeToken;
+  const mySessionGen = feedbackSessionGeneration;
   feedbackScreenshotLoading.value = { ...feedbackScreenshotLoading.value, [id]: true };
   feedbackScreenshotErrors.value = { ...feedbackScreenshotErrors.value, [id]: "" };
   try {
-    const res = await fetchSameOriginOwnerFeedbackScreenshot(activeToken, id);
-    if (myGen !== feedbackGeneration) return;
+    const res = await fetchSameOriginOwnerFeedbackScreenshot(token, id);
+    if (mySessionGen !== feedbackSessionGeneration || !activeToken) return;
+    const currentItems = feedbackInbox.value?.items;
+    if (!currentItems || !currentItems.some((item) => item.id === id)) {
+      return;
+    }
     if (res.ok) {
       feedbackScreenshotUrls.value = { ...feedbackScreenshotUrls.value, [id]: res.dataUrl };
       return;
     }
     feedbackScreenshotErrors.value = { ...feedbackScreenshotErrors.value, [id]: res.message };
   } finally {
-    if (myGen === feedbackGeneration) {
-      feedbackScreenshotLoading.value = { ...feedbackScreenshotLoading.value, [id]: false };
+    if (mySessionGen === feedbackSessionGeneration) {
+      const nextLoading = { ...feedbackScreenshotLoading.value };
+      delete nextLoading[id];
+      feedbackScreenshotLoading.value = nextLoading;
     }
   }
 }
@@ -367,6 +388,10 @@ function applyUnlockedSnapshot(
   }
   autoRefreshEnabled.value = readMonitorAutoRefresh();
   syncAutoRefreshTimer();
+  feedbackSessionGeneration += 1;
+  feedbackScreenshotUrls.value = {};
+  feedbackScreenshotLoading.value = {};
+  feedbackScreenshotErrors.value = {};
   void refreshPatrol();
   void refreshFeedback();
 }
@@ -572,7 +597,10 @@ onUnmounted(() => {
   fetchGeneration += 1;
   patrolGeneration += 1;
   feedbackGeneration += 1;
+  feedbackSessionGeneration += 1;
   feedbackScreenshotUrls.value = {};
+  feedbackScreenshotLoading.value = {};
+  feedbackScreenshotErrors.value = {};
   clearAutoRefreshTimer();
   clearCopiedVersionTimer();
   if (typeof document !== "undefined") {

@@ -392,6 +392,9 @@
           "405": {
             "$ref": "#/components/responses/MethodNotAllowedPostFailure"
           },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeoutFailure"
+          },
           "409": {
             "$ref": "#/components/responses/SchemaVersionConflictFailure"
           },
@@ -766,6 +769,16 @@
       },
       "PayloadTooLargeFailure": {
         "description": "Request body or uploaded screenshot exceeds configured size cap (`PAYLOAD_TOO_LARGE`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Failure"
+            }
+          }
+        }
+      },
+      "RequestTimeoutFailure": {
+        "description": "Client request body upload timed out within the per-route upload read budget (`UPSTREAM_TIMEOUT`, `retryable: true`).",
         "content": {
           "application/json": {
             "schema": {

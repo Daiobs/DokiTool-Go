@@ -140,10 +140,21 @@ func TestSnapCaddyEdgeTimeoutAnd413ContractParity(t *testing.T) {
 		}
 	}
 
-	// 5. Isolated @feedback_submit keeps 6MiB cap & matching Unified-v1 413 envelope without loosening @api's 512KiB cap
+	// 5. Isolated @feedback_submit keeps 6MiB cap, 30s timeout budget, & matching Unified-v1 413 envelope without loosening @api's 512KiB cap
 	fbBlock := extractCaddyBlock(t, src, "handle @feedback_submit {")
 	if !regexp.MustCompile(`max_size\s+6MiB\b`).MatchString(fbBlock) {
 		t.Fatalf("handle @feedback_submit must bound request_body max_size to 6MiB matching MaxFeedbackRequestBytes")
+	}
+	fbTimeoutMatch := reHeaderTimeout.FindStringSubmatch(fbBlock)
+	if len(fbTimeoutMatch) != 2 {
+		t.Fatalf("handle @feedback_submit missing response_header_timeout")
+	}
+	fbHeaderTimeout, err := time.ParseDuration(fbTimeoutMatch[1])
+	if err != nil {
+		t.Fatalf("parse feedback response_header_timeout %q: %v", fbTimeoutMatch[1], err)
+	}
+	if fbHeaderTimeout < defaultFeedbackReadTimeout || defaultFeedbackReadTimeout >= serverWriteWindow {
+		t.Fatalf("feedback timeout budget drift: caddy=%v goRead=%v serverWrite=%v", fbHeaderTimeout, defaultFeedbackReadTimeout, serverWriteWindow)
 	}
 	fbTooLargeHandler := extractCaddyBlock(t, errBlock, "handle @feedback_too_large {")
 	fbMatch := reRespond.FindStringSubmatch(fbTooLargeHandler)
