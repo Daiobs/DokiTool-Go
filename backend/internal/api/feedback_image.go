@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 )
@@ -107,6 +108,11 @@ func sanitizeJPEGFeedbackScreenshot(raw []byte) (sanitizedFeedbackImage, error) 
 	if !validFeedbackImageDimensions(w, h) {
 		return sanitizedFeedbackImage{}, errFeedbackImageDimensions
 	}
+	if orient := extractJPEGExifOrientation(raw); orient >= 2 && orient <= 8 {
+		img = applyEXIFOrientation(img, orient)
+		bounds = img.Bounds()
+		w, h = bounds.Dx(), bounds.Dy()
+	}
 	for _, quality := range []int{88, 78} {
 		var buf bytes.Buffer
 		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
@@ -136,6 +142,11 @@ func sanitizePNGFeedbackScreenshot(raw []byte) (sanitizedFeedbackImage, error) {
 	if !validFeedbackImageDimensions(w, h) {
 		return sanitizedFeedbackImage{}, errFeedbackImageDimensions
 	}
+	if orient := extractPNGExifOrientation(raw); orient >= 2 && orient <= 8 {
+		img = applyEXIFOrientation(img, orient)
+		bounds = img.Bounds()
+		w, h = bounds.Dx(), bounds.Dy()
+	}
 	for _, level := range []png.CompressionLevel{png.DefaultCompression, png.BestCompression} {
 		var buf bytes.Buffer
 		enc := png.Encoder{CompressionLevel: level}
@@ -154,6 +165,220 @@ func sanitizePNGFeedbackScreenshot(raw []byte) (sanitizedFeedbackImage, error) {
 		}
 	}
 	return sanitizedFeedbackImage{}, errFeedbackImageTooLarge
+}
+
+// parseTIFFOrientation reads EXIF IFD0 tag 0x0112 (Orientation, SHORT 1..8) from
+// a raw TIFF header ("II" little-endian or "MM" big-endian) with strict bounds
+// checks so malformed or adversarial metadata safely falls back to 1 (normal).
+func parseTIFFOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder
+	switch {
+	case tiff[0] == 'I' && tiff[1] == 'I':
+		bo = binary.LittleEndian
+	case tiff[0] == 'M' && tiff[1] == 'M':
+		bo = binary.BigEndian
+	default:
+		return 1
+	}
+	if bo.Uint16(tiff[2:4]) != 42 {
+		return 1
+	}
+	ifd0 := uint64(bo.Uint32(tiff[4:8]))
+	if ifd0 < 8 || ifd0+2 > uint64(len(tiff)) {
+		return 1
+	}
+	count := int(bo.Uint16(tiff[ifd0 : ifd0+2]))
+	if count <= 0 {
+		return 1
+	}
+	if count > 512 {
+		count = 512
+	}
+	for i := 0; i < count; i++ {
+		off := ifd0 + 2 + uint64(i)*12
+		if off+12 > uint64(len(tiff)) {
+			break
+		}
+		entry := tiff[off : off+12]
+		tag := bo.Uint16(entry[0:2])
+		fieldType := bo.Uint16(entry[2:4])
+		valCount := bo.Uint32(entry[4:8])
+		// Tag 0x0112 = Orientation; type 3 = SHORT (2 bytes), count = 1,
+		// left-justified in entry[8:10] for both little- and big-endian TIFF.
+		if tag == 0x0112 && fieldType == 3 && valCount == 1 {
+			orient := int(bo.Uint16(entry[8:10]))
+			if orient >= 1 && orient <= 8 {
+				return orient
+			}
+			return 1
+		}
+	}
+	return 1
+}
+
+func extractJPEGExifOrientation(raw []byte) int {
+	if len(raw) < 4 || raw[0] != 0xff || raw[1] != 0xd8 {
+		return 1
+	}
+	pos := 2
+	for segments := 0; pos < len(raw) && segments < 256; {
+		if raw[pos] != 0xff {
+			break
+		}
+		for pos < len(raw) && raw[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(raw) {
+			break
+		}
+		marker := raw[pos]
+		pos++
+		if marker == 0xda || marker == 0xd9 {
+			break
+		}
+		if marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
+			continue
+		}
+		if pos+2 > len(raw) {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(raw) {
+			break
+		}
+		segments++
+		payload := raw[pos+2 : pos+segLen]
+		pos += segLen
+		if marker == 0xe1 && len(payload) >= 14 && bytes.Equal(payload[:6], []byte("Exif\x00\x00")) {
+			if orient := parseTIFFOrientation(payload[6:]); orient >= 2 && orient <= 8 {
+				return orient
+			}
+		}
+	}
+	return 1
+}
+
+func extractPNGExifOrientation(raw []byte) int {
+	if len(raw) < 8 {
+		return 1
+	}
+	pos := 8
+	for chunks := 0; pos+12 <= len(raw) && chunks < 512; chunks++ {
+		chunkLen := uint64(binary.BigEndian.Uint32(raw[pos : pos+4]))
+		chunkType := string(raw[pos+4 : pos+8])
+		dataStart := uint64(pos) + 8
+		nextPos := dataStart + chunkLen + 4
+		if nextPos > uint64(len(raw)) {
+			break
+		}
+		if chunkType == "eXIf" {
+			return parseTIFFOrientation(raw[dataStart : dataStart+chunkLen])
+		}
+		if chunkType == "IEND" {
+			break
+		}
+		pos = int(nextPos)
+	}
+	return 1
+}
+
+func mapEXIFCoord(x, y, w, h, orientation int) (int, int) {
+	switch orientation {
+	case 2: // Flip horizontal
+		return w - 1 - x, y
+	case 3: // Rotate 180
+		return w - 1 - x, h - 1 - y
+	case 4: // Flip vertical
+		return x, h - 1 - y
+	case 5: // Transpose (flip horizontal + rotate 270 CW)
+		return y, x
+	case 6: // Rotate 90 CW
+		return h - 1 - y, x
+	case 7: // Transverse (flip horizontal + rotate 90 CW)
+		return h - 1 - y, w - 1 - x
+	case 8: // Rotate 270 CW (90 CCW)
+		return y, w - 1 - x
+	default:
+		return x, y
+	}
+}
+
+// applyEXIFOrientation rotates/flips pixel data into canonical upright orientation (1)
+// prior to re-encoding without EXIF metadata, so portrait camera photos stay upright.
+func applyEXIFOrientation(src image.Image, orientation int) image.Image {
+	if src == nil || orientation < 2 || orientation > 8 {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return src
+	}
+	dstW, dstH := w, h
+	if orientation >= 5 {
+		dstW, dstH = h, w
+	}
+
+	switch typed := src.(type) {
+	case *image.YCbCr:
+		dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+		for y := 0; y < h; y++ {
+			sy := b.Min.Y + y
+			for x := 0; x < w; x++ {
+				sx := b.Min.X + x
+				yi := typed.YOffset(sx, sy)
+				ci := typed.COffset(sx, sy)
+				r, g, bl := color.YCbCrToRGB(typed.Y[yi], typed.Cb[ci], typed.Cr[ci])
+				dx, dy := mapEXIFCoord(x, y, w, h, orientation)
+				off := dst.PixOffset(dx, dy)
+				dst.Pix[off] = r
+				dst.Pix[off+1] = g
+				dst.Pix[off+2] = bl
+				dst.Pix[off+3] = 255
+			}
+		}
+		return dst
+	case *image.RGBA:
+		dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+		for y := 0; y < h; y++ {
+			sy := b.Min.Y + y
+			for x := 0; x < w; x++ {
+				sx := b.Min.X + x
+				srcOff := typed.PixOffset(sx, sy)
+				dx, dy := mapEXIFCoord(x, y, w, h, orientation)
+				dstOff := dst.PixOffset(dx, dy)
+				copy(dst.Pix[dstOff:dstOff+4], typed.Pix[srcOff:srcOff+4])
+			}
+		}
+		return dst
+	case *image.NRGBA:
+		dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+		for y := 0; y < h; y++ {
+			sy := b.Min.Y + y
+			for x := 0; x < w; x++ {
+				sx := b.Min.X + x
+				srcOff := typed.PixOffset(sx, sy)
+				dx, dy := mapEXIFCoord(x, y, w, h, orientation)
+				dstOff := dst.PixOffset(dx, dy)
+				copy(dst.Pix[dstOff:dstOff+4], typed.Pix[srcOff:srcOff+4])
+			}
+		}
+		return dst
+	default:
+		dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+		for y := 0; y < h; y++ {
+			sy := b.Min.Y + y
+			for x := 0; x < w; x++ {
+				sx := b.Min.X + x
+				dx, dy := mapEXIFCoord(x, y, w, h, orientation)
+				dst.Set(dx, dy, src.At(sx, sy))
+			}
+		}
+		return dst
+	}
 }
 
 // sanitizeWebPFeedbackScreenshot validates a still WebP container per RFC 9649

@@ -1000,3 +1000,222 @@ func TestFeedbackPerRouteReadTimeoutAnd408Classification(t *testing.T) {
 		}
 	})
 }
+
+func makeTestTIFFOrientation(bigEndian bool, orientation uint16, extraMarker string) []byte {
+	var bo binary.ByteOrder = binary.LittleEndian
+	hdr := []byte{'I', 'I'}
+	if bigEndian {
+		bo = binary.BigEndian
+		hdr = []byte{'M', 'M'}
+	}
+	// Header (8B) + IFD0 count (2B) + 2 entries (24B) + nextIFD (4B) + marker
+	buf := make([]byte, 8+2+24+4)
+	copy(buf[0:2], hdr)
+	bo.PutUint16(buf[2:4], 42)
+	bo.PutUint32(buf[4:8], 8) // IFD0 offset
+	bo.PutUint16(buf[8:10], 2)
+	// Entry 0: unrelated Make tag (0x010F)
+	bo.PutUint16(buf[10:12], 0x010f)
+	bo.PutUint16(buf[12:14], 2) // ASCII
+	bo.PutUint32(buf[14:18], 4)
+	copy(buf[18:22], "CAM\x00")
+	// Entry 1: Orientation tag (0x0112), SHORT (3), count=1
+	bo.PutUint16(buf[22:24], 0x0112)
+	bo.PutUint16(buf[24:26], 3)
+	bo.PutUint32(buf[26:30], 1)
+	bo.PutUint16(buf[30:32], orientation)
+	if extraMarker != "" {
+		buf = append(buf, []byte(extraMarker)...)
+	}
+	return buf
+}
+
+func makeQuadrantTestImage(w, h int) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	// Four pure, easily distinguishable quadrant colors:
+	// TL = Red (240, 20, 20), TR = Green (20, 220, 20), BL = Blue (20, 40, 240), BR = Yellow (240, 230, 20)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var c color.NRGBA
+			switch {
+			case x < w/2 && y < h/2:
+				c = color.NRGBA{R: 240, G: 20, B: 20, A: 255}
+			case x >= w/2 && y < h/2:
+				c = color.NRGBA{R: 20, G: 220, B: 20, A: 255}
+			case x < w/2 && y >= h/2:
+				c = color.NRGBA{R: 20, G: 40, B: 240, A: 255}
+			default:
+				c = color.NRGBA{R: 240, G: 230, B: 20, A: 180}
+			}
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	return img
+}
+
+func classifyQuadrantColor(c color.Color) string {
+	r16, g16, b16, _ := c.RGBA()
+	r, g, b := r16>>8, g16>>8, b16>>8
+	switch {
+	case r > 180 && g < 100 && b < 100:
+		return "R"
+	case r < 100 && g > 160 && b < 100:
+		return "G"
+	case r < 100 && g < 110 && b > 170:
+		return "B"
+	case r > 140 && g > 140 && b < 80:
+		return "Y"
+	default:
+		return fmt.Sprintf("?(%d,%d,%d)", r, g, b)
+	}
+}
+
+func TestSanitizeFeedbackScreenshotAppliesEXIFOrientationForJPEGAndPNG(t *testing.T) {
+	// Source image is 64x32 landscape with quadrants:
+	// TL=R, TR=G
+	// BL=B, BR=Y
+	src := makeQuadrantTestImage(64, 32)
+	var baseJPEG bytes.Buffer
+	if err := jpeg.Encode(&baseJPEG, src, &jpeg.Options{Quality: 98}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	rawBase := baseJPEG.Bytes()
+
+	// Expected upright [TL, TR, BL, BR] quadrant labels and dimensions after applying each EXIF orientation 1..8
+	cases := []struct {
+		orient     uint16
+		bigEndian  bool
+		prependXMP bool
+		wantW      int
+		wantH      int
+		wantQuads  [4]string // TL, TR, BL, BR
+	}{
+		{1, false, false, 64, 32, [4]string{"R", "G", "B", "Y"}},
+		{2, true, false, 64, 32, [4]string{"G", "R", "Y", "B"}},
+		{3, false, false, 64, 32, [4]string{"Y", "B", "G", "R"}},
+		{4, true, false, 64, 32, [4]string{"B", "Y", "R", "G"}},
+		{5, false, false, 32, 64, [4]string{"R", "B", "G", "Y"}},
+		{6, true, true, 32, 64, [4]string{"B", "R", "Y", "G"}}, // Portrait 90 CW + XMP APP1 before Exif APP1
+		{7, false, false, 32, 64, [4]string{"Y", "G", "B", "R"}},
+		{8, true, false, 32, 64, [4]string{"G", "Y", "R", "B"}}, // Portrait 90 CCW
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("jpeg_orientation_%d", tc.orient), func(t *testing.T) {
+			secret := fmt.Sprintf("GPS_ORIENT_SECRET_%d", tc.orient)
+			tiff := makeTestTIFFOrientation(tc.bigEndian, tc.orient, secret)
+			exifPayload := append([]byte("Exif\x00\x00"), tiff...)
+
+			var withMeta bytes.Buffer
+			withMeta.Write(rawBase[:2]) // SOI
+			if tc.prependXMP {
+				xmp := []byte("http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta/>")
+				xmpLen := uint16(len(xmp) + 2)
+				withMeta.Write([]byte{0xff, 0xe1, byte(xmpLen >> 8), byte(xmpLen)})
+				withMeta.Write(xmp)
+			}
+			segLen := uint16(len(exifPayload) + 2)
+			withMeta.Write([]byte{0xff, 0xe1, byte(segLen >> 8), byte(segLen)})
+			withMeta.Write(exifPayload)
+			withMeta.Write(rawBase[2:])
+
+			out, err := SanitizeFeedbackScreenshot(withMeta.Bytes())
+			if err != nil {
+				t.Fatalf("SanitizeFeedbackScreenshot(orient=%d): %v", tc.orient, err)
+			}
+			if out.Width != tc.wantW || out.Height != tc.wantH {
+				t.Fatalf("orient=%d dims=%dx%d want %dx%d", tc.orient, out.Width, out.Height, tc.wantW, tc.wantH)
+			}
+			if bytes.Contains(out.Data, []byte(secret)) {
+				t.Fatalf("orient=%d leaked EXIF secret after re-encode", tc.orient)
+			}
+			if gotAfter := extractJPEGExifOrientation(out.Data); gotAfter != 1 {
+				t.Fatalf("orient=%d sanitized output still carries EXIF orientation=%d", tc.orient, gotAfter)
+			}
+			decoded, err := jpeg.Decode(bytes.NewReader(out.Data))
+			if err != nil {
+				t.Fatalf("decode sanitized jpeg: %v", err)
+			}
+			dw, dh := decoded.Bounds().Dx(), decoded.Bounds().Dy()
+			if dw != tc.wantW || dh != tc.wantH {
+				t.Fatalf("decoded dims=%dx%d want %dx%d", dw, dh, tc.wantW, tc.wantH)
+			}
+			gotQuads := [4]string{
+				classifyQuadrantColor(decoded.At(dw/4, dh/4)),
+				classifyQuadrantColor(decoded.At(3*dw/4, dh/4)),
+				classifyQuadrantColor(decoded.At(dw/4, 3*dh/4)),
+				classifyQuadrantColor(decoded.At(3*dw/4, 3*dh/4)),
+			}
+			if gotQuads != tc.wantQuads {
+				t.Fatalf("orient=%d quadrants=%v want %v", tc.orient, gotQuads, tc.wantQuads)
+			}
+		})
+	}
+
+	// PNG eXIf orientation (6 = 90 CW, transparent NRGBA preserved, eXIf chunk stripped)
+	t.Run("png_exif_orientation_6_preserves_alpha_and_strips_chunk", func(t *testing.T) {
+		var basePNG bytes.Buffer
+		if err := png.Encode(&basePNG, src); err != nil {
+			t.Fatalf("png.Encode: %v", err)
+		}
+		rawPNG := basePNG.Bytes()
+		// Insert eXIf chunk right after PNG signature (8B) + IHDR chunk (25B = 4+4+13+4)
+		tiff := makeTestTIFFOrientation(false, 6, "PNG_ORIENT_EXIF_SECRET")
+		exifChunk := makePNGChunk("eXIf", tiff)
+		var withExif bytes.Buffer
+		withExif.Write(rawPNG[:33])
+		withExif.Write(exifChunk)
+		withExif.Write(rawPNG[33:])
+
+		out, err := SanitizeFeedbackScreenshot(withExif.Bytes())
+		if err != nil {
+			t.Fatalf("SanitizeFeedbackScreenshot(png orient 6): %v", err)
+		}
+		if out.Width != 32 || out.Height != 64 {
+			t.Fatalf("png orient=6 dims=%dx%d want 32x64", out.Width, out.Height)
+		}
+		if bytes.Contains(out.Data, []byte("PNG_ORIENT_EXIF_SECRET")) || bytes.Contains(out.Data, []byte("eXIf")) {
+			t.Fatal("sanitized PNG still contains eXIf metadata")
+		}
+		decoded, err := png.Decode(bytes.NewReader(out.Data))
+		if err != nil {
+			t.Fatalf("decode sanitized png: %v", err)
+		}
+		// Original BR (Yellow with alpha=180) moves to BL (dw/4, 3*dh/4) under 90 CW!
+		_, _, _, a16 := decoded.At(8, 48).RGBA()
+		if a8 := a16 >> 8; a8 < 170 || a8 > 190 {
+			t.Fatalf("expected translucent alpha ~180 preserved at rotated BL quadrant, got %d", a8)
+		}
+		if got := classifyQuadrantColor(decoded.At(8, 16)); got != "B" {
+			t.Fatalf("png orient=6 TL quadrant=%q want B", got)
+		}
+	})
+
+	// Malformed / adversarial EXIF payloads never panic and safely default to orientation 1
+	t.Run("malformed_exif_headers_fail_safe_to_normal", func(t *testing.T) {
+		malformedPayloads := [][]byte{
+			[]byte("Exif\x00\x00II"),                                                // truncated
+			[]byte("Exif\x00\x00XX\x00\x2a\x00\x00\x00\x08"),                        // bad byte order
+			[]byte("Exif\x00\x00MM\x00\x99\x00\x00\x00\x08"),                        // bad TIFF magic
+			[]byte("Exif\x00\x00MM\x00\x2a\xff\xff\xff\xff"),                        // huge OOB IFD0 offset
+			[]byte("Exif\x00\x00II\x2a\x00\x08\x00\x00\x00\xff\xff\x12\x01"),        // huge count, truncated entry
+			append([]byte("Exif\x00\x00"), makeTestTIFFOrientation(true, 9, "")...), // out-of-range orientation 9
+		}
+		for i, payload := range malformedPayloads {
+			var withBad bytes.Buffer
+			withBad.Write(rawBase[:2])
+			segLen := uint16(len(payload) + 2)
+			withBad.Write([]byte{0xff, 0xe1, byte(segLen >> 8), byte(segLen)})
+			withBad.Write(payload)
+			withBad.Write(rawBase[2:])
+
+			out, err := SanitizeFeedbackScreenshot(withBad.Bytes())
+			if err != nil {
+				t.Fatalf("malformed case %d unexpectedly failed: %v", i, err)
+			}
+			if out.Width != 64 || out.Height != 32 {
+				t.Fatalf("malformed case %d dims=%dx%d want 64x32", i, out.Width, out.Height)
+			}
+		}
+	})
+}

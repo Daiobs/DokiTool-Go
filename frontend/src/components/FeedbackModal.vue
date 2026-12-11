@@ -63,7 +63,7 @@ const copy = computed(() => {
       privacyNotice:
         "Do not enter passwords, cookies, Bearer tokens, or private signed URLs. Feedback is used solely for troubleshooting and automatically deleted after 30 days.",
       screenshotLabel: "Screenshot",
-      dropzoneTitle: "Click or drag a screenshot here",
+      dropzoneTitle: "Click, drag, or paste (Ctrl/Cmd+V) a screenshot",
       dropzoneHint: "JPG / PNG / WebP · Max 5 MB · EXIF metadata stripped automatically",
       removeScreenshot: "Remove screenshot",
       contactLabel: "Contact",
@@ -89,7 +89,7 @@ const copy = computed(() => {
     };
   }
   return {
-    title: "问题反馈",
+    title: "遇到了什么问题？",
     subtitle: "遇到解析失败、下载异常或界面问题？欢迎填写具体情况，我们会尽快排查。",
     closeLabel: "关闭反馈弹窗",
     descLabel: "问题描述",
@@ -99,7 +99,7 @@ const copy = computed(() => {
     privacyNotice:
       "请勿填写账号密码、Cookie、Bearer 令牌或带签名的私有链接；提交内容仅用于问题排查，服务端最长留存 30 天后自动清理。",
     screenshotLabel: "问题截图",
-    dropzoneTitle: "点击或拖拽上传截图",
+    dropzoneTitle: "点击、拖拽或按 Ctrl/Cmd+V 粘贴截图",
     dropzoneHint: "支持 JPG / PNG / WebP · 单张不超过 5 MB · 自动清除 EXIF 信息",
     removeScreenshot: "移除截图",
     contactLabel: "联系方式",
@@ -131,6 +131,15 @@ const canSubmit = computed(
     trimmedDescLength.value >= MIN_DESCRIPTION_LEN &&
     trimmedDescLength.value <= MAX_DESCRIPTION_LEN,
 );
+const selectedFileName = computed(() => {
+  const f = selectedFile.value;
+  if (!f) return "";
+  if (f.name && f.name.trim()) return f.name.trim();
+  const mime = (f.type || "").toLowerCase();
+  if (mime === "image/jpeg") return "screenshot.jpg";
+  if (mime === "image/webp") return "screenshot.webp";
+  return "screenshot.png";
+});
 
 function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
@@ -192,6 +201,41 @@ function handleFileChange(event: Event) {
 function handleDrop(event: DragEvent) {
   isDragging.value = false;
   applyFile(event.dataTransfer?.files?.[0]);
+}
+
+function extractClipboardImageFile(data: DataTransfer | null | undefined): File | null {
+  if (!data) return null;
+  if (data.items && data.items.length > 0) {
+    for (let i = 0; i < data.items.length; i += 1) {
+      const item = data.items[i];
+      if (item && item.kind === "file" && (!item.type || item.type.toLowerCase().startsWith("image/"))) {
+        const file = item.getAsFile?.();
+        if (file) return file;
+      }
+    }
+  }
+  if (data.files && data.files.length > 0) {
+    for (let i = 0; i < data.files.length; i += 1) {
+      const file = data.files[i];
+      if (
+        file &&
+        (!file.type ||
+          file.type.toLowerCase().startsWith("image/") ||
+          ALLOWED_IMAGE_EXT_RE.test(file.name || ""))
+      ) {
+        return file;
+      }
+    }
+  }
+  return null;
+}
+
+function handlePaste(event: ClipboardEvent) {
+  if (submitting.value || receipt.value) return;
+  const pastedImage = extractClipboardImageFile(event.clipboardData);
+  if (!pastedImage) return;
+  event.preventDefault();
+  applyFile(pastedImage);
 }
 
 function triggerFilePicker() {
@@ -261,7 +305,7 @@ async function handleSubmit() {
     form.append("website", honeypot.value);
   }
   if (selectedFile.value) {
-    form.append("screenshot", selectedFile.value, selectedFile.value.name || "screenshot.png");
+    form.append("screenshot", selectedFile.value, selectedFileName.value || "screenshot.png");
   }
 
   submitting.value = true;
@@ -392,6 +436,7 @@ onMounted(() => {
       document.body.style.overflow = "hidden";
     }
     document.addEventListener("keydown", handleKeydown);
+    document.addEventListener("paste", handlePaste);
   }
   void nextTick(() => {
     descriptionRef.value?.focus();
@@ -402,6 +447,7 @@ onUnmounted(() => {
   revokePreviewUrl();
   if (typeof document !== "undefined") {
     document.removeEventListener("keydown", handleKeydown);
+    document.removeEventListener("paste", handlePaste);
     if (document.body?.style) {
       document.body.style.overflow = previousBodyOverflow;
     }
@@ -556,12 +602,12 @@ onUnmounted(() => {
               <img
                 v-if="previewUrl"
                 :src="previewUrl"
-                :alt="selectedFile.name"
+                :alt="selectedFileName"
                 class="fb-preview-thumb"
                 data-testid="feedback-preview-img"
               />
               <div class="fb-preview-meta">
-                <span class="fb-preview-name">{{ selectedFile.name }}</span>
+                <span class="fb-preview-name" data-testid="feedback-preview-name">{{ selectedFileName }}</span>
                 <span class="fb-preview-size">{{ formatFileSize(selectedFile.size) }}</span>
               </div>
               <button

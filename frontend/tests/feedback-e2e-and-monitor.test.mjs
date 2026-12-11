@@ -411,6 +411,174 @@ test("FeedbackModal: client validation, EXIF-notice privacy copy, multipart subm
   }
 });
 
+test("FeedbackModal: Ctrl/Cmd+V clipboard screenshot paste preserves text paste, validates MIME, synthesizes filename, and cleans up listener", async () => {
+  const FeedbackModal = await loadSfc(
+    new URL("../src/components/FeedbackModal.vue", import.meta.url),
+    {
+      modules: {
+        "../services/apiConfig": { apiConfig: { baseUrl: "" } },
+      },
+    },
+  );
+  const { makeNode, findAll, textOf } = createVDomRenderer();
+  const root = makeNode("root");
+
+  const origDoc = globalThis.document;
+  const origCreateObj = URL.createObjectURL;
+  const origRevokeObj = URL.revokeObjectURL;
+  const docListeners = new Map();
+  const createdUrls = [];
+  const revokedUrls = [];
+
+  globalThis.document = {
+    activeElement: null,
+    body: { style: { overflow: "" } },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  URL.createObjectURL = (blob) => {
+    const u = `blob:paste-preview-${createdUrls.length + 1}-${blob.size}`;
+    createdUrls.push(u);
+    return u;
+  };
+  URL.revokeObjectURL = (u) => {
+    revokedUrls.push(u);
+  };
+
+  let app;
+  try {
+    const customRenderer = createRenderer({
+      patchProp(el, key, _prev, next) {
+        if (key.startsWith("on") && typeof next === "function") {
+          el.listeners[key.slice(2).toLowerCase()] = next;
+        } else if (key === "value") {
+          el.value = next;
+          el.props.value = next;
+        } else if (next == null || next === false) {
+          delete el.props[key];
+        } else {
+          el.props[key] = next;
+        }
+      },
+      insert(child, parent, anchor) {
+        if (child.parent) {
+          const idx = child.parent.children.indexOf(child);
+          if (idx >= 0) child.parent.children.splice(idx, 1);
+        }
+        child.parent = parent;
+        if (anchor) {
+          const idx = parent.children.indexOf(anchor);
+          if (idx >= 0) {
+            parent.children.splice(idx, 0, child);
+            return;
+          }
+        }
+        parent.children.push(child);
+      },
+      remove(child) {
+        if (!child.parent) return;
+        const idx = child.parent.children.indexOf(child);
+        if (idx >= 0) child.parent.children.splice(idx, 1);
+        child.parent = null;
+      },
+      createElement: (type) => makeNode(type),
+      createText: (text) => makeNode("#text", text),
+      createComment: (text) => makeNode("#comment", text),
+      setText: (n, t) => { n.text = t; },
+      setElementText: (el, t) => { el.children = t ? [makeNode("#text", t)] : []; },
+      parentNode: (n) => n.parent,
+      nextSibling: (n) => {
+        if (!n.parent) return null;
+        const idx = n.parent.children.indexOf(n);
+        return idx >= 0 ? n.parent.children[idx + 1] || null : null;
+      },
+      querySelector: () => root,
+    });
+
+    app = customRenderer.createApp({
+      render: () => h(FeedbackModal, { locale: "zh-CN", pageContext: "home" }),
+    });
+    app.mount(root);
+    await nextTick();
+
+    const pasteHandlers = docListeners.get("paste");
+    assert.equal(pasteHandlers?.size, 1, "FeedbackModal must register document paste listener on mount");
+    const [onPaste] = [...pasteHandlers];
+
+    // Dropzone copy advertises Ctrl/Cmd+V paste
+    const dropzone = findAll(root, (n) => n.props["data-testid"] === "feedback-dropzone")[0];
+    assert.match(textOf(dropzone), /Ctrl\/Cmd\+V/);
+
+    // 1. Plain-text paste must NOT call preventDefault() or attach a screenshot
+    let textPrevented = false;
+    onPaste({
+      clipboardData: {
+        items: [{ kind: "string", type: "text/plain", getAsFile: () => null }],
+        files: [],
+      },
+      preventDefault() {
+        textPrevented = true;
+      },
+    });
+    await nextTick();
+    assert.equal(textPrevented, false);
+    assert.equal(findAll(root, (n) => n.props["data-testid"] === "feedback-preview-card").length, 0);
+
+    // 2. Unsupported pasted image (GIF) calls preventDefault() and surfaces format error
+    let gifPrevented = false;
+    const gifFile = new File([new Uint8Array([0x47, 0x49, 0x46, 0x38])], "anim.gif", { type: "image/gif" });
+    onPaste({
+      clipboardData: {
+        items: [{ kind: "file", type: "image/gif", getAsFile: () => gifFile }],
+        files: [gifFile],
+      },
+      preventDefault() {
+        gifPrevented = true;
+      },
+    });
+    await nextTick();
+    assert.equal(gifPrevented, true);
+    const errGif = findAll(root, (n) => n.props["data-testid"] === "feedback-error-banner")[0];
+    assert.match(textOf(errGif), /JPG、PNG 或 WebP/);
+
+    // 3. Valid pasted PNG with empty filename attaches preview and synthesizes screenshot.png
+    let pngPrevented = false;
+    const pastedPng = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])], "", { type: "image/png" });
+    onPaste({
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => pastedPng }],
+        files: [pastedPng],
+      },
+      preventDefault() {
+        pngPrevented = true;
+      },
+    });
+    await nextTick();
+    assert.equal(pngPrevented, true);
+    const previewImg = findAll(root, (n) => n.props["data-testid"] === "feedback-preview-img")[0];
+    assert.ok(previewImg);
+    assert.equal(previewImg.props.src, createdUrls[0]);
+    const previewName = findAll(root, (n) => n.props["data-testid"] === "feedback-preview-name")[0];
+    assert.equal(textOf(previewName), "screenshot.png");
+
+    // 4. Unmounting removes paste listener and revokes preview URL
+    app.unmount();
+    app = null;
+    assert.equal(docListeners.get("paste")?.size, 0, "paste listener must be removed on unmount");
+    assert.deepEqual(revokedUrls, createdUrls);
+  } finally {
+    app?.unmount?.();
+    globalThis.document = origDoc;
+    URL.createObjectURL = origCreateObj;
+    URL.revokeObjectURL = origRevokeObj;
+  }
+});
+
 test("Monitor feedback client & FeedbackInboxCard: strict Owner auth, data: URI screenshot, validation, and read-only CSP", async () => {
   const validInbox = {
     enabled: true,
