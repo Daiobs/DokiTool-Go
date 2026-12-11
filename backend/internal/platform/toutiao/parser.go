@@ -111,10 +111,15 @@ func (p *Parser) parseLegacy(parent context.Context, input string) (unified.Obje
 	}
 	var parsed200 unified.Object
 	if fromCache && page.ok {
-		stale := page.status == 403 || page.status == 429
+		// Respect upstream HTTP 429 rate limits and explicit anti-bot/CAPTCHA
+		// verification pages without rotating or replaying anonymous ttwid
+		// sessions. Only refresh a cached ttwid once on HTTP 403 or an empty
+		// 200 HTML shell missing RENDER_DATA (never on valid RENDER_DATA pages
+		// or verification challenges mapped to code 429).
+		stale := page.status == 403
 		if !stale && page.status == 200 {
 			parsed200 = responseFromPage(page.body, id)
-			if !unified.Equal(parsed200["code"], 200) {
+			if !renderScript.MatchString(page.body) && !unified.Equal(parsed200["code"], 429) {
 				stale = true
 			}
 		}

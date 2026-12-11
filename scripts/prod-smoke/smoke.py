@@ -2884,9 +2884,14 @@ def _extract_max_video_resolution(payload: dict[str, Any]) -> tuple[int, int]:
 
 
 def _is_high_res_2k4k(width: int, height: int) -> bool:
+    """Mirror backend probe.IsHighResOriginalDimensions (>1080p genuine 2K/4K)."""
     if width <= 0 or height <= 0:
         return False
-    return min(width, height) >= 1440 or max(width, height) >= 2560
+    short_edge = min(width, height)
+    long_edge = max(width, height)
+    if long_edge > 16384:
+        return False
+    return short_edge >= 1440 or (long_edge >= 2560 and short_edge >= 1080)
 
 
 def render_json_report(report: dict[str, Any]) -> str:

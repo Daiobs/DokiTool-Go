@@ -3206,6 +3206,19 @@ class ProdSmokeUnitTests(unittest.TestCase):
         self.assertEqual(smoke.resolve_cold_latency_slo_budget(samples, "bilibili"), ("dual_node_original", 3800))
         self.assertEqual(smoke.resolve_cold_latency_slo_budget(samples, "facebook"), ("ytdlp", 5000))
 
+        # 1b. Verify _is_high_res_2k4k mirrors backend probe.IsHighResOriginalDimensions
+        self.assertTrue(smoke._is_high_res_2k4k(3840, 2160))
+        self.assertTrue(smoke._is_high_res_2k4k(2160, 3840))
+        self.assertTrue(smoke._is_high_res_2k4k(2560, 1440))
+        self.assertTrue(smoke._is_high_res_2k4k(1440, 1440))
+        self.assertTrue(smoke._is_high_res_2k4k(2560, 1080))
+        self.assertTrue(smoke._is_high_res_2k4k(3840, 1600))
+        self.assertFalse(smoke._is_high_res_2k4k(1920, 1080))
+        self.assertFalse(smoke._is_high_res_2k4k(2560, 480))
+        self.assertFalse(smoke._is_high_res_2k4k(3840, 720))
+        self.assertFalse(smoke._is_high_res_2k4k(20000, 10000))
+        self.assertFalse(smoke._is_high_res_2k4k(0, 2160))
+
         # 2. Fast cold parse or reused parse -> zero advisory
         self.assertIsNone(smoke.evaluate_cold_latency_advisory(samples, "platform:kuaishou", 1200, "items=1"))
         self.assertIsNone(smoke.evaluate_cold_latency_advisory(samples, "platform:kuaishou", 4000, "items=1 (reused)"))
