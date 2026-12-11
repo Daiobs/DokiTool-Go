@@ -1,6 +1,6 @@
 # DokiTool — Complete Product Capability Reference & Authorized Integration Guide
 
-> Deterministic SSOT-generated reference for DokiTool `v0.1.19` (Chinese Home: https://snap.dokitool.com/ | English Home: https://snap.dokitool.com/en/ | Compact Index: https://snap.dokitool.com/llms.txt).
+> Deterministic SSOT-generated reference for DokiTool `v0.1.20` (Chinese Home: https://snap.dokitool.com/ | English Home: https://snap.dokitool.com/en/ | Compact Index: https://snap.dokitool.com/llms.txt).
 > Positioning: Managed hosted product capability manual plus authorized Bearer-token Agent CLI / Stdio MCP integration reference.
 
 ## 1. Hosted Service Usage Boundary & Non-Free-API Notice
@@ -414,9 +414,9 @@ curl -sS -H "Authorization: Bearer <DOKITOOL_API_TOKEN>" \
 | `SERVICE_NOT_CONFIGURED` | `service_unavailable` | Server capability disabled | 服务端该能力未启用 |
 | `INTERNAL_ERROR` | `unknown` | Internal service error | 服务内部错误 |
 
-## 8. Authorized `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.19`)
+## 8. Authorized `dokitool-agent` CLI / Stdio MCP Architecture (`v0.1.20`)
 
-- **Availability & Runtime**: Zero-dependency Python 3.9+ stdlib client `dokitool-agent` (`v0.1.19`) maintained for authorized operators and Bearer-authenticated environments (not publicly distributed on PyPI or public wheel endpoints).
+- **Availability & Runtime**: Zero-dependency Python 3.9+ stdlib client `dokitool-agent` (`v0.1.20`) maintained for authorized operators and Bearer-authenticated environments (not publicly distributed on PyPI or public wheel endpoints).
 - **MCP Protocol Family**: JSON-RPC 2.0 over stdio supporting handshake-based `initialize` protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05` (stateless `2026-07-28` `server/discover` returns `-32601`).
 - **Mandatory Security Guardrails**:
   - **Env-Only Authentication**: Supply `DOKITOOL_API_TOKEN` via environment variables; passing `--token` / `-t` on CLI `argv` is rejected (exit code `2`) to prevent shell-history and `ps` exposure.
