@@ -4,6 +4,16 @@ All notable user-facing and operational changes to **DokiTool** are documented i
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) starting from the unified `v0.1.0` formal release baseline. Pre-`0.1.0` migration and engineering history is archived in [docs/HISTORY.md](docs/HISTORY.md).
 
+## [0.1.21] - 2026-12-11
+
+Production smoke/patrol verification maintenance release fixing `direct_markers:douyin` false-positive failures on CORS-403 overseas experiment nodes (`*-ov-experiment.zjcdn.com`, `#219`), while keeping Go backends (`dokitool` + `shanghai-resolver`), **Chrome MV3 Extension (`0.1.19`, `extension_zip: false`, zero extension diff)**, `platforms.json` 18-platform catalog, Unified Media API `schema_version: "1.0"`, Caddy config, and pinned runtimes (`yt-dlp 2026.12.06` / `deno 2.9.9` / `ejs 0.9.0`) unchanged.
+
+### Highlights
+- **Douyin `direct_markers` Experiment Host Parity & Negative Guard (`#219`)**:
+  - Added domain-scoped `excluded_host_suffixes: ["-ov-experiment.zjcdn.com"]` under `direct_marker_platforms.douyin` in `scripts/prod-smoke/samples.json`, matching `backend/internal/platform/douyin/public_media.go` (`isExperimentZjcdnHost`).
+  - Added fail-closed `excluded_host_suffixes` config validation in `scripts/prod-smoke/smoke.py` (`load_samples`) and updated `check_direct_markers` to exempt `*-ov-experiment.zjcdn.com` from `missing_marker` false positives while negatively asserting they are never illegally marked `browser_fetch="allowed"`, reporting `(N excluded withheld)` in PASS summaries.
+  - Added 8-case regression and Go-to-Smoke parity coverage in `scripts/prod-smoke/test_smoke.py` and synced `scripts/prod-smoke/README.md`.
+
 ## [0.1.20] - 2026-12-11
 
 Pre-launch reliability, cold-parse latency, in-site feedback loop, and toolchain security hardening across the Go backend (`dokitool` + `shanghai-resolver`), Web SPA (`dokitool-web`), `/monitor`, OpenAPI & smoke/patrol verification (**Chrome MV3 Extension strictly unchanged at `0.1.19`** with zero extension code diff, `extension_zip: false`, and no browser extension update required; `platforms.json` 18-platform catalog, Unified Media API `schema_version: "1.0"`, and runtime pins `yt-dlp 2026.12.06` / `deno 2.9.9` / `ejs 0.9.0` unchanged).
