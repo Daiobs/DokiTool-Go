@@ -270,7 +270,7 @@ case "$url" in
     ;;
   *"/downloads/"*)
     rel="downloads/${url#*/downloads/}"
-    rel="${rel%%\?*}"
+    rel="${rel%%\\?*}"
     if [ "${MOCK_FAIL_STATIC_ROUTE:-}" = "/${rel}" ]; then exit 22; fi
     if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then exit 22; fi
     cat "$MOCK_FRONTEND_SYMLINK/$rel"
@@ -282,7 +282,10 @@ case "$url" in
     ;;
   *"/assets/"*)
     rel="assets/${url#*/assets/}"
-    rel="${rel%%\?*}"
+    rel="${rel%%\\?*}"
+    if [ "${MOCK_FAIL_ASSET:-}" = "$rel" ]; then
+      exit 22
+    fi
     if [ ! -f "$MOCK_FRONTEND_SYMLINK/$rel" ]; then
       exit 22
     fi
@@ -290,7 +293,7 @@ case "$url" in
     ;;
   *"/helper/"*)
     rel="helper/${url#*/helper/}"
-    rel="${rel%%\?*}"
+    rel="${rel%%\\?*}"
     if [ "$rel" = "helper/extension-version.json" ]; then
       if [ "${MOCK_FAIL_EXT_VERSION_HTTP:-0}" = "1" ]; then
         exit 22
@@ -2245,17 +2248,19 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             releases_root = Path(sb["releases_root"])  # type: ignore[arg-type]
             fe_link = Path(sb["frontend_symlink"])  # type: ignore[arg-type]
 
-            # Build NEW_SHA frontend bundle containing /batch/, /en/batch/, /extension/, /en/extension/, /monitor, /downloads/* + lazy chunks
+            # Build NEW_SHA frontend bundle containing /batch/, /en/batch/, /extension/, /en/extension/, /monitor (+ unique assets), /downloads/* + lazy chunks
             rich_files = {
                 "index.html": b'<html><script src="/assets/main-new.js"></script></html>',
                 "assets/main-new.js": b"console.log('main-new');\n",
                 "assets/batch-chunk-new.js": b"console.log('batch-new');\n",
                 "assets/ext-chunk-new.js": b"console.log('ext-new');\n",
-                "batch/index.html": b'<html><div data-batch-page-chunk="/assets/batch-chunk-new.js">batch-zh</div></html>\n',
+                "assets/monitor-new.js": b"console.log('monitor-new');\n",
+                "assets/monitor-new.css": b"body{margin:0}\n",
+                "batch/index.html": b'<html><script src="/assets/main-new.js"></script><div data-batch-page-chunk="/assets/batch-chunk-new.js">batch-zh</div></html>\n',
                 "en/batch/index.html": b'<html><div data-batch-page-chunk="/assets/batch-chunk-new.js">batch-en</div></html>\n',
-                "extension/index.html": b'<html><div data-extension-guide-chunk="/assets/ext-chunk-new.js">ext-zh</div></html>\n',
+                "extension/index.html": b'<html><script src="/assets/main-new.js"></script><div data-extension-guide-chunk="/assets/ext-chunk-new.js">ext-zh</div></html>\n',
                 "en/extension/index.html": b'<html><div data-extension-guide-chunk="/assets/ext-chunk-new.js">ext-en</div></html>\n',
-                "monitor.html": b"<html><body>monitor</body></html>\n",
+                "monitor.html": b'<html><link rel="stylesheet" href="/assets/monitor-new.css"><script type="module" src="/assets/monitor-new.js"></script></html>\n',
                 "downloads/worker.js": b'const BUILD = "test-worker";\n',
                 "downloads/bridge.html": b'<html><body id="dokitool-download-bridge"></body></html>\n',
             }
@@ -2296,7 +2301,35 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             self.assertIn("/extension/ SHA-256 mismatch", res_corrupt.stderr)
             self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
 
-            # 3) Healthy deploy with all static routes + lazy chunks -> succeeds!
+            # 3) Fault injection: broken /batch/ lazy chunk 404 -> deploy.sh fails smoke and auto-rolls back!
+            env_fail_chunk = dict(sb["env"])  # type: ignore[arg-type]
+            env_fail_chunk["MOCK_FAIL_ASSET"] = "assets/batch-chunk-new.js"
+            res_fail_chunk = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_fail_chunk,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_fail_chunk.returncode, 0)
+            self.assertIn("assets/batch-chunk-new.js", res_fail_chunk.stderr)
+            self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
+
+            # 4) Fault injection: broken /monitor unique chunk 404 -> deploy.sh fails smoke and auto-rolls back!
+            env_fail_mon_chunk = dict(sb["env"])  # type: ignore[arg-type]
+            env_fail_mon_chunk["MOCK_FAIL_ASSET"] = "assets/monitor-new.js"
+            res_fail_mon = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                env=env_fail_mon_chunk,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_fail_mon.returncode, 0)
+            self.assertIn("assets/monitor-new.js", res_fail_mon.stderr)
+            self.assertEqual(fe_link.resolve(), (releases_root / OLD_SHA / "frontend" / "dist").resolve())
+
+            # 5) Healthy deploy with all static routes + lazy chunks + monitor assets -> succeeds!
             res_ok = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
                 env=sb["env"],  # type: ignore[arg-type]
@@ -2307,7 +2340,71 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             self.assertEqual(res_ok.returncode, 0, msg=f"stdout:\n{res_ok.stdout}\nstderr:\n{res_ok.stderr}")
             self.assertEqual(fe_link.resolve(), (releases_root / NEW_SHA / "frontend" / "dist").resolve())
 
-            # 4) Rollback to legacy OLD_SHA (whose manifest omits /batch/ and /extension/) stays 100% backward-compatible!
+            # 6) Non-legacy rollback target WITH frontend_dist_files (exercises rollback.sh static-route + monitor-asset liveness 100%)
+            rich_prev_sha = "3" * 40
+            prev_dir = releases_root / rich_prev_sha
+            prev_bin = prev_dir / "bin" / "dokitool"
+            prev_bin.parent.mkdir(parents=True, exist_ok=True)
+            prev_bin_bytes = _make_fake_binary(rich_prev_sha)
+            prev_bin.write_bytes(prev_bin_bytes)
+            prev_bin.chmod(0o755)
+            prev_fe = prev_dir / "frontend" / "dist"
+            prev_files = {
+                "index.html": b'<html><script src="/assets/main-prev.js"></script></html>',
+                "assets/main-prev.js": b"console.log('main-prev');\n",
+                "assets/batch-chunk-prev.js": b"console.log('batch-prev');\n",
+                "assets/monitor-prev.js": b"console.log('monitor-prev');\n",
+                "batch/index.html": b'<html><div data-batch-page-chunk="/assets/batch-chunk-prev.js">batch-prev</div></html>\n',
+                "en/batch/index.html": b'<html><div>batch-prev-en</div></html>\n',
+                "extension/index.html": b'<html><div>ext-prev</div></html>\n',
+                "en/extension/index.html": b'<html><div>ext-prev-en</div></html>\n',
+                "monitor.html": b'<html><script type="module" src="/assets/monitor-prev.js"></script></html>\n',
+                "downloads/worker.js": b'const BUILD = "prev-worker";\n',
+                "downloads/bridge.html": b'<html><body id="dokitool-download-bridge"></body></html>\n',
+            }
+            for rel, content in prev_files.items():
+                dst = prev_fe / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(content)
+            (prev_dir / "release-manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "release_tag": "build-3333333",
+                        "source_sha": rich_prev_sha,
+                        "artifacts": {"dokitool": {"sha256": _sha256_bytes(prev_bin_bytes)}},
+                        "frontend_dist_files": {k: _sha256_bytes(v) for k, v in prev_files.items()},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 6a) Rollback fault injection: /monitor unique asset 404 -> rollback.sh fails smoke & restores NEW_SHA!
+            env_rb_fail_mon = dict(sb["env"])  # type: ignore[arg-type]
+            env_rb_fail_mon["MOCK_FAIL_ASSET"] = "assets/monitor-prev.js"
+            res_rb_fail = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), rich_prev_sha],
+                env=env_rb_fail_mon,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_rb_fail.returncode, 0)
+            self.assertIn("assets/monitor-prev.js", res_rb_fail.stderr)
+            self.assertEqual(fe_link.resolve(), (releases_root / NEW_SHA / "frontend" / "dist").resolve())
+
+            # 6b) Healthy non-legacy rollback -> verifies all static routes & monitor assets and switches cleanly!
+            res_rb_rich = subprocess.run(
+                ["bash", str(ROLLBACK_SCRIPT), rich_prev_sha],
+                env=sb["env"],  # type: ignore[arg-type]
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_rb_rich.returncode, 0, msg=f"stdout:\n{res_rb_rich.stdout}\nstderr:\n{res_rb_rich.stderr}")
+            self.assertEqual(fe_link.resolve(), (releases_root / rich_prev_sha / "frontend" / "dist").resolve())
+
+            # 7) Rollback to legacy OLD_SHA (whose manifest omits /batch/ and /extension/) stays 100% backward-compatible!
             res_rb = subprocess.run(
                 ["bash", str(ROLLBACK_SCRIPT), OLD_SHA],
                 env=sb["env"],  # type: ignore[arg-type]

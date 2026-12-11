@@ -1711,7 +1711,7 @@ if isinstance(dist_files, dict):
         ("en/batch/index.html", "/en/batch/", "0"),
         ("extension/index.html", "/extension/", "1"),
         ("en/extension/index.html", "/en/extension/", "0"),
-        ("monitor.html", "/monitor", "0"),
+        ("monitor.html", "/monitor", "1"),
         ("downloads/worker.js", "/downloads/worker.js", "0"),
         ("downloads/bridge.html", "/downloads/bridge.html", "0"),
     )
@@ -1727,6 +1727,7 @@ PY
       return 1
     fi
     if [ -n "$static_route_specs" ]; then
+      local checked_static_assets=$'\n'"${asset_refs}"$'\n'
       local route_path route_sha route_check_assets route_assets route_asset
       while IFS='|' read -r route_path route_sha route_check_assets; do
         [ -n "$route_path" ] || continue
@@ -1762,10 +1763,14 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
         if [ -n "$route_assets" ]; then
           while IFS= read -r route_asset; do
             [ -n "$route_asset" ] || continue
+            case "$checked_static_assets" in
+              *$'\n'"${route_asset}"$'\n'*) continue ;;
+            esac
             if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${route_asset}" 2>/dev/null; then
               echo "Smoke check failed: ${route_path} asset GET ${PUBLIC_SITE_URL%/}/${route_asset} did not return HTTP 200" >&2
               return 1
             fi
+            checked_static_assets+="${route_asset}"$'\n'
           done <<< "$route_assets"
         fi
       done <<< "$static_route_specs"

@@ -18,13 +18,13 @@
 
 | 检查组 | 默认状态 | 检查内容 |
 | --- | --- | --- |
-| `frontend_hashes` | 传 `--manifest` 时执行，否则 `SKIP` | 对照构建产物 `release-manifest.json` 的 `frontend_dist_files`，逐文件（含 `/`、`index.html`、`/helper/extension-version.json`、`/helper/dokitool-chrome-extension.zip` 等）校验线上静态文件原始字节 SHA-256 |
+| `frontend_hashes` | 传 `--manifest` 时执行，否则 `SKIP` | 对照构建产物 `release-manifest.json` 的 `frontend_dist_files`，逐文件并同步探测干净入口路由（含 `/`、`/batch/`、`/en/batch/`、`/extension/`、`/en/extension/`、`/monitor`、`index.html`、`/helper/extension-version.json`、`/helper/dokitool-chrome-extension.zip` 等）校验线上静态文件原始字节 SHA-256 |
 | `platforms` | 开启 | `GET /api/platforms?schema_version=1.0` 返回 `200 OK`，`data.platforms` 长度为 `18` 且 18 个核心平台 ID 与 `backend/config/platforms.json` 完整匹配 |
 | `youtube_context` | 开启 | `GET /api/youtube/context?schema_version=1.0` 返回 `200 OK` 与有效 `player_id`/`expires_at`；延迟超过阈值（默认 `2000ms`，可由 `--youtube-context-warn-ms` 覆写）触发 `WARN` 预警，超过失败阈值触发 `FAIL` |
 | `cache` | 开启 | 对缓存样本连续发起 2 次间隔 `>= 8.0s` 的 `/api/parse`，校验两次响应原始字节 SHA-256 与 `generated_at` 完全一致 |
 | `x_fast_path` | 开启 | 校验 X 视频样本返回 `200 OK` 且包含 `https://video.twimg.com` MP4 `file` 直链规格 |
 | `douyin_domestic` | 开启 | 校验抖音样本媒体域名包含 `*.douyinvod.com`（确认上海 `pull` 解析通道生效） |
-| `direct_markers` | 开启 | 校验 `douyin`、`xiaohongshu`（同时要求全部媒体源 `100%` 为 `https://`，`0` 个 `http://`）、`kuaishou`、`pipixia` 已验证 HTTPS CDN 源带 `browser_fetch: "allowed"` |
+| `direct_markers` | 开启 | 校验 `douyin`、`xiaohongshu`、`kuaishou`、`pipixia`、`jimeng`、`doubao` 已验证 HTTPS CDN 源带 `browser_fetch: "allowed"`（其中 `xiaohongshu`、`jimeng`、`doubao` 同时要求全部媒体源 `100%` 为 `https://`，`0` 个 `http://`） |
 | `all_platforms` | 开启（`--tier tier-a` / `all`） | 按 `samples.json` 中每平台的 `server_parse` 能力策略校验 18 个核心平台（严格区分目录契约、部署服务端解析能力与扩展协同能力）：默认 `required` 平台（16 个）必须返回合法 `200 OK` 统一协议响应、非空且非占位符 `title` 与可用媒体源；`youtube`（`optional_with_helper`）返回 `200 OK` 记 `PASS`，若因部署开关关闭返回严格契约 `503 SERVICE_NOT_CONFIGURED`（非可重试），则联动核验 `/api/youtube/context` 协同助手可用后记 `SKIP`（助手异常或非契约 503 仍记 `FAIL`），若服务端独立解析触发机房出口风控返回严格 JSON 契约 `403 UPSTREAM_BLOCKED`，则仅在联动核验 `/api/youtube/context` 为 `PASS` 时降级记 `WARN` 并在 `note` 中显式保留无扩展 Web/Agent 退化与「仅验证 context、未验证完整扩展 finalize 端到端链路」声明（助手非 `PASS` 或非契约 `403` 仍记 `FAIL`，完整扩展 `finalize` 由 Stage 2 浏览器验收覆盖）；`tiktok`（`egress_restricted`）返回 `200 OK` 记 `PASS`，已知机房出口受限返回严格 JSON 契约 `403 UPSTREAM_BLOCKED` 记 `WARN` 而非误报解析器回归（`503`/`502`/`500` 或非 JSON `403` 仍记 `FAIL`）；所有平台作品下架/删除归类为 `SAMPLE_STALE` |
 | `tier_b_platforms` | 默认 `SKIP`（传 `--tier tier-b` / `all` 或 `--only tier_b_platforms` 开启） | 校验 Tier-B 长尾站点轮询池（支持 `--tier-b-limit <N>` 按 UTC 日序轮转抽样，并遵循 `samples.json` 中各条目的 `server_parse` 策略，如 `vimeo` 的 `egress_restricted` 遇严格契约 `403 UPSTREAM_BLOCKED` 记 `WARN` 短路） |
 | `api_boundary` | 开启（排在全部解析检查之后） | 校验接口鉴权与网关白名单边界（不触发 `/api/parse` 8s 间隔）：① `GET /api/stats?schema_version=1.0` 不带头返回 `401` JSON（`code: "UNAUTHORIZED"`）；② 随机未白名单路径 `GET /api/<random>` 返回 `404` JSON（`code: "NOT_FOUND"`，拒绝 HTML/纯文本兜底） |
@@ -77,7 +77,7 @@ python3 -B scripts/prod-smoke/test_smoke.py
 2. **自动环境探测（零本机硬编码）**：按 `--chrome-bin` → `DOKITOOL_CHROME_BIN` → Playwright 缓存最新 `Google Chrome for Testing` → 系统 Chrome/Chromium 依次探测；网络代理按 `--proxy` → `HTTPS_PROXY` / `HTTP_PROXY`（遵守 `NO_PROXY` 且回环地址始终直连）自动适配，拒绝 URL 或代理 URL 携带凭据。
 3. **只读默认与受控同步**：默认只读不修改 Git 跟踪文件、不执行 GitHub 写操作；可选 `--sync-local-extension <dir>` 仅在扩展 ZIP 验签通过且目标目录未被 Git 跟踪（如 gitignored 的 `frontend/dist-extension`）时原子解压同步。
 4. **并行提速与三级风险分档**（详见 [`docs/RELEASE-RECEIPT.md` §3](../../docs/RELEASE-RECEIPT.md)）：
-   - **`lite`（默认，约 10–15s）**：并行运行 ① 官方扩展 ZIP 安全边界验签 + 可选 HTTP 安全头/预压缩 `br`/`/llms.txt`/真 `404`/`/api/stats` 匿名 `401` 核验；② 纯网页无头 Chrome（`/` 水合 + 主题启动 + `/downloads/` 模块 SW 注册与 `/downloads/bridge.html` iframe `MessageChannel` `ping` + `/monitor` 桌面/`390×844` 零横向溢出 + `0` CSP/报错）；③ 零修改官方扩展无头 Chrome（`WEB_EXT_PING`、无「有新版」提示、零油猴全局、`0` CSP/报错）。
+   - **`lite`（默认，约 10–15s）**：并行运行 ① 官方扩展 ZIP 安全边界验签 + 可选 HTTP 安全头/关键静态路由（`/batch/`、`/en/batch/`、`/extension/`、`/en/extension/`）/预压缩 `br`/`/llms.txt`/真 `404`/`/api/stats` 匿名 `401` 核验；② 纯网页无头 Chrome（`/` 水合 + 主题启动 + `/downloads/` 模块 SW 注册与 `/downloads/bridge.html` iframe `MessageChannel` `ping` + `/monitor`、`/batch/`、`/extension/` 真实 Vue 水合/交互与桌面/`390×844` 零横向溢出 + `0` CSP/报错）；③ 零修改官方扩展无头 Chrome（`WEB_EXT_PING` 6 项能力含 `hls_download`、无「有新版」提示、零油猴全局、`0` CSP/报错）。
    - **`full`**：在 `lite` 基础上复用已验签的扩展 Chrome 实例追加线上 B 站 + 间隔 `>= 8.5s` 后的 YouTube 零油猴真实解析抽测；可选 `--with-mux-save` 进一步校验 Mediabunny 双轨落盘容器头与非 36 位 UUID 文件名。若部署机本地/代理出口被 YouTube 触发匿名验证（`LOGIN_REQUIRED`），仅在扩展握手通过、B 站实测通过、零 CSP/控制台报错且线上 `/api/youtube/context?schema_version=1.0` 实测返回有效 `TVHTML5` 上下文时才降级为 `WARN`（不误触发回滚；若启用 `--with-mux-save`，当 B 站默认流具备 DASH 合流能力时自动回落至 B 站实测双轨落盘，否则诚实记为 `WARN` 而非伪造合流通过）；任何服务端异常或受限视频仍严格 `FAIL`。
 5. **Fail-Closed 脱敏与一键出回执**：写入 `--json-out` / `--md-out` 或 stdout 前强制扫描完整 URL、IPv4/IPv6、`xsec_token`/`owner_token`/`Bearer`、`ticket=`/`sign=`/`sig=`、查询串、`/api/media/` 路径及 `/Users/`、`/home/`、`C:\Users\` 本机路径，命中即报错退出非零。
 

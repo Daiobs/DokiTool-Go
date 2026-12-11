@@ -1802,6 +1802,7 @@ class SmokeRunner:
             ("/en/batch/", "en/batch/index.html"),
             ("/extension/", "extension/index.html"),
             ("/en/extension/", "en/extension/index.html"),
+            ("/monitor", "monitor.html"),
         ):
             if manifest_key in dist_files:
                 targets.append((entry_route, entry_route, str(dist_files[manifest_key]).lower()))

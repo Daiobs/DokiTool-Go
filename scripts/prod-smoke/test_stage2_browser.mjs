@@ -1137,6 +1137,9 @@ async function startMockSiteServer({
   youtubeMode = "ok",
   youtubeContextStatus = 200,
   breakStaticRoute = "",
+  batchChunkMode = "ok",
+  extGuideChunkMode = "ok",
+  mobileOverflowWidth = 0,
 } = {}) {
   const themeBootstrapCode =
     "(()=>{document.documentElement.style.colorScheme='light'})()";
@@ -1258,8 +1261,92 @@ app.appendChild(main);
 `,
     "utf8",
   );
+  const overflowRule =
+    mobileOverflowWidth > 0
+      ? `.monitor-root,[data-batch-parse-page],[data-extension-guide-page]{min-width:${mobileOverflowWidth}px;width:${mobileOverflowWidth}px;box-sizing:border-box}`
+      : "";
   const monitorCssRaw = Buffer.from(
-    "html,body{margin:0;padding:0;width:100%;overflow-x:hidden}.monitor-root{max-width:100%;padding:12px;box-sizing:border-box}\n",
+    mobileOverflowWidth > 0
+      ? `html,body{margin:0;padding:0;width:100%}${overflowRule}\n`
+      : "html,body{margin:0;padding:0;width:100%;overflow-x:hidden}.monitor-root{max-width:100%;padding:12px;box-sizing:border-box}\n",
+    "utf8",
+  );
+  const sharedPageCssRaw = Buffer.from(
+    `html,body{margin:0;padding:0;width:100%}${overflowRule}\n`,
+    "utf8",
+  );
+  const batchEntryJsRaw = Buffer.from(
+    batchChunkMode === "noop_entry"
+      ? "// intentional no-op entry script (zero hydration)\n"
+      : `const app = document.getElementById('app');
+(async () => {
+  try {
+    const mod = await import('/assets/batch-chunk-Mock1234.js');
+    mod.hydrateBatch(app);
+  } catch {
+    app.innerHTML = '<canvas class="particle-canvas"></canvas><section data-batch-page-fallback="true" role="status">fallback</section>';
+  }
+})();
+`,
+    "utf8",
+  );
+  const batchChunkJsRaw = Buffer.from(
+    batchChunkMode === "delay_throw"
+      ? `throw new Error('simulated batch chunk crash');\n`
+      : `export function hydrateBatch(app) {
+  if (!app.querySelector('canvas.particle-canvas')) {
+    const c = document.createElement('canvas');
+    c.className = 'particle-canvas';
+    app.prepend(c);
+  }
+  const textarea = app.querySelector('[data-batch-input], textarea');
+  const startBtn = app.querySelector('[data-batch-start-btn]');
+  if (!textarea || !startBtn) return;
+  const sync = () => {
+    const hasUrl = /https?:\\/\\//i.test(textarea.value || '');
+    startBtn.disabled = !hasUrl;
+  };
+  startBtn.textContent = document.documentElement.lang === 'en' ? 'Start Batch Parse' : '开始批量解析';
+  textarea.addEventListener('input', sync);
+  sync();
+}
+`,
+    "utf8",
+  );
+  const extGuideEntryJsRaw = Buffer.from(
+    extGuideChunkMode === "noop_entry"
+      ? "// intentional no-op entry script (zero hydration)\n"
+      : `const app = document.getElementById('app');
+(async () => {
+  try {
+    const mod = await import('/assets/ext-guide-chunk-Mock1234.js');
+    mod.hydrateExtensionGuide(app);
+  } catch {
+    app.innerHTML = '<canvas class="particle-canvas"></canvas><section data-extension-guide-fallback="true" role="status">fallback</section>';
+  }
+})();
+`,
+    "utf8",
+  );
+  const extGuideChunkJsRaw = Buffer.from(
+    extGuideChunkMode === "delay_throw"
+      ? `throw new Error('simulated extension guide chunk crash');\n`
+      : `export function hydrateExtensionGuide(app) {
+  if (!app.querySelector('canvas.particle-canvas')) {
+    const c = document.createElement('canvas');
+    c.className = 'particle-canvas';
+    app.prepend(c);
+  }
+  const tabs = Array.from(app.querySelectorAll('[role="tablist"] button[role="tab"]'));
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => {
+      for (const other of tabs) {
+        other.setAttribute('aria-selected', other === tab ? 'true' : 'false');
+      }
+    });
+  }
+}
+`,
     "utf8",
   );
 
@@ -1349,15 +1436,17 @@ self.addEventListener("message", (event) => {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DokiTool Batch Mock</title>
+  <link rel="stylesheet" href="/assets/shared-Mock1234.css">
   <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
 </head>
 <body>
   <div id="app">
     <section data-batch-parse-page="true">
-      <textarea></textarea>
-      <button type="button" data-batch-start-btn>开始解析</button>
+      <textarea data-batch-input></textarea>
+      <button type="button" data-batch-start-btn disabled>正在准备…</button>
     </section>
   </div>
+  <script type="module" src="/assets/batch-entry-Mock1234.js"></script>
 </body>
 </html>`,
     "utf8",
@@ -1369,15 +1458,17 @@ self.addEventListener("message", (event) => {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DokiTool Batch Mock EN</title>
+  <link rel="stylesheet" href="/assets/shared-Mock1234.css">
   <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
 </head>
 <body>
   <div id="app">
     <section data-batch-parse-page="true">
-      <textarea></textarea>
-      <button type="button" data-batch-start-btn>Start Batch Parse</button>
+      <textarea data-batch-input></textarea>
+      <button type="button" data-batch-start-btn disabled>Preparing…</button>
     </section>
   </div>
+  <script type="module" src="/assets/batch-entry-Mock1234.js"></script>
 </body>
 </html>`,
     "utf8",
@@ -1389,6 +1480,7 @@ self.addEventListener("message", (event) => {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DokiTool Extension Guide Mock</title>
+  <link rel="stylesheet" href="/assets/shared-Mock1234.css">
   <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
 </head>
 <body>
@@ -1396,8 +1488,13 @@ self.addEventListener("message", (event) => {
     <article data-extension-guide-page="true">
       <a href="/helper/dokitool-chrome-extension.zip" data-extension-guide-zip-link>Download</a>
       <code data-extension-pinned-id>${DOKITOOL_EXTENSION_ID}</code>
+      <div role="tablist">
+        <button type="button" role="tab" aria-selected="true">首次安装</button>
+        <button type="button" role="tab" aria-selected="false">覆盖升级</button>
+      </div>
     </article>
   </div>
+  <script type="module" src="/assets/ext-guide-entry-Mock1234.js"></script>
 </body>
 </html>`,
     "utf8",
@@ -1409,6 +1506,7 @@ self.addEventListener("message", (event) => {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DokiTool Extension Guide Mock EN</title>
+  <link rel="stylesheet" href="/assets/shared-Mock1234.css">
   <script id="dokitool-theme-bootstrap">${themeBootstrapCode}</script>
 </head>
 <body>
@@ -1416,8 +1514,13 @@ self.addEventListener("message", (event) => {
     <article data-extension-guide-page="true">
       <a href="/helper/dokitool-chrome-extension.zip" data-extension-guide-zip-link>Download</a>
       <code data-extension-pinned-id>${DOKITOOL_EXTENSION_ID}</code>
+      <div role="tablist">
+        <button type="button" role="tab" aria-selected="true">First Install</button>
+        <button type="button" role="tab" aria-selected="false">Overwrite Upgrade</button>
+      </div>
     </article>
   </div>
+  <script type="module" src="/assets/ext-guide-entry-Mock1234.js"></script>
 </body>
 </html>`,
     "utf8",
@@ -1568,6 +1671,77 @@ self.addEventListener("message", (event) => {
         "X-Frame-Options": "DENY",
       });
       res.end(monitorCssRaw);
+      return;
+    }
+
+    if (pathname === "/assets/shared-Mock1234.css") {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": "text/css; charset=utf-8",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Frame-Options": "DENY",
+      });
+      res.end(sharedPageCssRaw);
+      return;
+    }
+
+    if (pathname === "/assets/batch-entry-Mock1234.js") {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Frame-Options": "DENY",
+      });
+      res.end(batchEntryJsRaw);
+      return;
+    }
+
+    if (pathname === "/assets/batch-chunk-Mock1234.js") {
+      const delay = batchChunkMode === "delay_404" || batchChunkMode === "delay_throw" ? 250 : 0;
+      setTimeout(() => {
+        if (batchChunkMode === "delay_404") {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("chunk not found");
+          return;
+        }
+        res.writeHead(200, {
+          ...baseHeaders,
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "X-Frame-Options": "DENY",
+        });
+        res.end(batchChunkJsRaw);
+      }, delay);
+      return;
+    }
+
+    if (pathname === "/assets/ext-guide-entry-Mock1234.js") {
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Frame-Options": "DENY",
+      });
+      res.end(extGuideEntryJsRaw);
+      return;
+    }
+
+    if (pathname === "/assets/ext-guide-chunk-Mock1234.js") {
+      const delay = extGuideChunkMode === "delay_404" || extGuideChunkMode === "delay_throw" ? 250 : 0;
+      setTimeout(() => {
+        if (extGuideChunkMode === "delay_404") {
+          res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("chunk not found");
+          return;
+        }
+        res.writeHead(200, {
+          ...baseHeaders,
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "X-Frame-Options": "DENY",
+        });
+        res.end(extGuideChunkJsRaw);
+      }, delay);
       return;
     }
 
@@ -1839,7 +2013,7 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       const brokenReport = await runStage2({
         baseUrl: brokenBatchMock.baseUrl,
         profile: "lite",
-        timeoutSeconds: 20,
+        timeoutSeconds: 4,
       });
       assert.equal(brokenReport.passed, false);
       assert.equal(brokenReport.environment.residual_chrome, 0);
@@ -1849,6 +2023,101 @@ describe("Loopback mock end-to-end headless Chrome verification", () => {
       assert.equal(brokenById.get("web_batch_hydration")?.status, "FAIL");
     } finally {
       await brokenBatchMock.close();
+    }
+  });
+
+  test("213-P1-1: /batch/ and /extension/ fail closed on delayed lazy-chunk 404, runtime throw, and no-op static script", async (t) => {
+    if (skipBrowser) {
+      t.skip("browser tests disabled via DOKITOOL_STAGE2_SKIP_BROWSER=1");
+      return;
+    }
+    if (!discoveredChrome) {
+      if (requireBrowser) {
+        assert.fail("Chrome binary required (DOKITOOL_STAGE2_REQUIRE_BROWSER=1) but not found");
+      }
+      t.skip("Chrome binary not available in local environment");
+      return;
+    }
+
+    for (const mode of ["delay_404", "delay_throw", "noop_entry"]) {
+      const mock = await startMockSiteServer({
+        batchChunkMode: mode,
+        extGuideChunkMode: mode,
+      });
+      try {
+        const report = await runStage2({
+          baseUrl: mock.baseUrl,
+          profile: "lite",
+          skipHttpChecks: true,
+          timeoutSeconds: mode === "noop_entry" ? 3 : 8,
+        });
+        assert.equal(report.passed, false, `mode=${mode} must fail closed`);
+        assert.equal(report.environment.residual_chrome, 0);
+        const byId = new Map(report.checks.map((c) => [c.id, c]));
+        assert.equal(
+          byId.get("web_batch_hydration")?.status,
+          "FAIL",
+          `web_batch_hydration must FAIL under mode=${mode}`,
+        );
+        assert.equal(
+          byId.get("web_extension_guide_hydration")?.status,
+          "FAIL",
+          `web_extension_guide_hydration must FAIL under mode=${mode}`,
+        );
+        if (mode !== "noop_entry") {
+          assert.match(byId.get("web_batch_hydration")?.note || "", /fallback/i);
+          assert.match(byId.get("web_extension_guide_hydration")?.note || "", /fallback/i);
+        }
+      } finally {
+        await mock.close();
+      }
+    }
+  });
+
+  test("213-P1-2: mobile 390x844 overflow detection catches (390px, 1440px] pure-mobile overflow across /monitor, /batch/, and /extension/", async (t) => {
+    if (skipBrowser) {
+      t.skip("browser tests disabled via DOKITOOL_STAGE2_SKIP_BROWSER=1");
+      return;
+    }
+    if (!discoveredChrome) {
+      if (requireBrowser) {
+        assert.fail("Chrome binary required (DOKITOOL_STAGE2_REQUIRE_BROWSER=1) but not found");
+      }
+      t.skip("Chrome binary not available in local environment");
+      return;
+    }
+
+    // 600px fits cleanly inside desktop 1440x900 (0px overflow) while overflowing mobile 390x844 by +210px.
+    const mock = await startMockSiteServer({ mobileOverflowWidth: 600 });
+    try {
+      const report = await runStage2({
+        baseUrl: mock.baseUrl,
+        profile: "lite",
+        skipHttpChecks: true,
+        timeoutSeconds: 10,
+      });
+      assert.equal(report.passed, false);
+      assert.equal(report.environment.residual_chrome, 0);
+      const byId = new Map(report.checks.map((c) => [c.id, c]));
+      for (const id of [
+        "web_monitor_responsive",
+        "web_batch_hydration",
+        "web_extension_guide_hydration",
+      ]) {
+        assert.equal(byId.get(id)?.status, "FAIL", `${id} must catch 600px mobile overflow`);
+        assert.match(
+          byId.get(id)?.note || "",
+          /mobile 390x844 overflow=/,
+          `${id} must report mobile 390x844 overflow`,
+        );
+        assert.doesNotMatch(
+          byId.get(id)?.note || "",
+          /desktop overflow=/,
+          `${id} must have 0 desktop overflow for 600px width`,
+        );
+      }
+    } finally {
+      await mock.close();
     }
   });
 

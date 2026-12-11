@@ -3101,13 +3101,14 @@ class ProdSmokeUnitTests(unittest.TestCase):
                 )
 
     def test_frontend_hashes_probes_clean_static_entry_routes_and_direct_marker_covers_jimeng_doubao(self) -> None:
-        """Area D: frontend_hashes verifies /batch/, /en/batch/, /extension/, /en/extension/ clean URLs and direct_marker covers jimeng & doubao."""
+        """Area D: frontend_hashes verifies /batch/, /en/batch/, /extension/, /en/extension/, /monitor clean URLs and direct_marker covers jimeng & doubao."""
         clock = FakeClock()
         with tempfile.TemporaryDirectory() as tmp, FakeDokiServer(clock) as srv:
             batch_zh = b"<!doctype html><section data-batch-parse-page='true'>zh</section>"
             batch_en = b"<!doctype html><section data-batch-parse-page='true'>en</section>"
             ext_zh = b"<!doctype html><article data-extension-guide-page='true'>zh</article>"
             ext_en = b"<!doctype html><article data-extension-guide-page='true'>en</article>"
+            monitor_html = b"<!doctype html><div id='app'>monitor</div>"
             srv.static_files.update({
                 "batch/": batch_zh,
                 "batch/index.html": batch_zh,
@@ -3117,6 +3118,8 @@ class ProdSmokeUnitTests(unittest.TestCase):
                 "extension/index.html": ext_zh,
                 "en/extension/": ext_en,
                 "en/extension/index.html": ext_en,
+                "monitor": monitor_html,
+                "monitor.html": monitor_html,
             })
             manifest_obj = {
                 "schema_version": "1.0",
@@ -3127,12 +3130,13 @@ class ProdSmokeUnitTests(unittest.TestCase):
                     "en/batch/index.html": hashlib.sha256(batch_en).hexdigest(),
                     "extension/index.html": hashlib.sha256(ext_zh).hexdigest(),
                     "en/extension/index.html": hashlib.sha256(ext_en).hexdigest(),
+                    "monitor.html": hashlib.sha256(monitor_html).hexdigest(),
                 },
             }
             manifest_path = Path(tmp) / "release-manifest.json"
             manifest_path.write_text(json.dumps(manifest_obj), encoding="utf-8")
 
-            # 1) All 4 clean directory URLs + direct_marker:jimeng & direct_marker:doubao PASS
+            # 1) All 5 clean entry URLs + direct_marker:jimeng & direct_marker:doubao PASS
             rc, out, err = self._run_cli(
                 [
                     "--base-url",
@@ -3172,6 +3176,27 @@ class ProdSmokeUnitTests(unittest.TestCase):
             by_id_fail = {c["id"]: c for c in json.loads(out_fail)["checks"]}
             self.assertEqual(by_id_fail["frontend_hashes"]["status"], "FAIL")
             self.assertIn("/batch/:HTTP_404", by_id_fail["frontend_hashes"]["note"])
+
+            # 3) Restoring /batch/ and breaking clean route /monitor MUST also fail closed
+            srv.static_files["batch/"] = batch_zh
+            del srv.static_files["monitor"]
+            rc_mon, out_mon, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--manifest",
+                    str(manifest_path),
+                    "--only",
+                    "frontend_hashes",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc_mon, 1)
+            by_id_mon = {c["id"]: c for c in json.loads(out_mon)["checks"]}
+            self.assertEqual(by_id_mon["frontend_hashes"]["status"], "FAIL")
+            self.assertIn("/monitor:HTTP_404", by_id_mon["frontend_hashes"]["note"])
 
 
 if __name__ == "__main__":
