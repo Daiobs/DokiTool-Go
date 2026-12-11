@@ -3274,6 +3274,318 @@ class ProdSmokeUnitTests(unittest.TestCase):
             self.assertIn("冷解析耗时参考超阈", md)
             self.assertIn("`kuaishou`", md)
 
+    def test_douyin_experiment_zjcdn_excluded_host_direct_markers_and_go_parity(self) -> None:
+        # 1. Helper boundary unit checks
+        self.assertTrue(
+            smoke._matches_excluded_host_suffix(
+                "v5-dy-ov-experiment.zjcdn.com", ("-ov-experiment.zjcdn.com",)
+            )
+        )
+        self.assertTrue(
+            smoke._matches_excluded_host_suffix(
+                "V3-DY-OV-EXPERIMENT.ZJCDN.COM.", ("-ov-experiment.zjcdn.com",)
+            )
+        )
+        self.assertFalse(
+            smoke._matches_excluded_host_suffix(
+                "-ov-experiment.zjcdn.com", ("-ov-experiment.zjcdn.com",)
+            )
+        )
+        self.assertFalse(
+            smoke._matches_excluded_host_suffix(
+                "v5-hl-mly-ov.zjcdn.com", ("-ov-experiment.zjcdn.com",)
+            )
+        )
+        self.assertFalse(
+            smoke._matches_excluded_host_suffix(
+                "v5-dy-ov-experiment.douyinvod.com", ("-ov-experiment.zjcdn.com",)
+            )
+        )
+        self.assertFalse(
+            smoke._matches_excluded_host_suffix(
+                "v5-dy-ov-experiment.zjcdn.com.evil.test", ("-ov-experiment.zjcdn.com",)
+            )
+        )
+        self.assertTrue(
+            smoke._matches_excluded_host_suffix("a.bad.zjcdn.com", (".bad.zjcdn.com",))
+        )
+        self.assertFalse(
+            smoke._matches_excluded_host_suffix("bad.zjcdn.com", (".bad.zjcdn.com",))
+        )
+        self.assertTrue(
+            smoke._matches_excluded_host_suffix("bad.zjcdn.com", ("bad.zjcdn.com",))
+        )
+
+        # 2. Go public_media.go <-> samples.json parity guard
+        go_public_media = (
+            SMOKE_DIR.parents[1] / "backend/internal/platform/douyin/public_media.go"
+        ).read_text(encoding="utf-8")
+        self.assertIn('strings.HasSuffix(host, ".zjcdn.com")', go_public_media)
+        self.assertIn('strings.Contains(host, "-ov-experiment.")', go_public_media)
+        samples = smoke.load_samples(SMOKE_DIR / "samples.json")
+        douyin_dm = samples["direct_marker_platforms"]["douyin"]
+        self.assertIn("-ov-experiment.zjcdn.com", douyin_dm.get("excluded_host_suffixes", []))
+
+        # 3. Malformed excluded_host_suffixes fails closed in load_samples()
+        for bad_val in (
+            "-ov-experiment.zjcdn.com",
+            [""],
+            ["https://v5-dy-ov-experiment.zjcdn.com"],
+            [123],
+            ["-"],
+        ):
+            with self.subTest(bad_excluded=bad_val), tempfile.TemporaryDirectory() as td:
+                bad_cfg = json.loads(json.dumps(samples))
+                bad_cfg["direct_marker_platforms"]["douyin"]["excluded_host_suffixes"] = bad_val
+                bad_path = Path(td) / "samples.json"
+                bad_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                with self.assertRaises(smoke.SmokeError):
+                    smoke.load_samples(bad_path)
+
+        def make_douyin_payload(sources: list[dict[str, Any]]) -> dict[str, Any]:
+            env = make_envelope("douyin")
+            env["data"]["items"][0]["variants"][0]["delivery"]["sources"] = sources
+            env["data"]["items"][0]["default"]["url"] = sources[0]["url"]
+            return env
+
+        clock = FakeClock()
+        with FakeDokiServer(clock) as srv:
+            # 4. Production repro: healthy douyinvod + non-experiment zjcdn (with experiment fallback_url)
+            #    + 4 demoted *-ov-experiment.zjcdn.com sources without browser_fetch='allowed' -> PASS
+            def prod_repro_handler(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "douyin":
+                    return 200, make_douyin_payload(
+                        [
+                            {
+                                "id": "s-vod",
+                                "url": "https://v26-cold.douyinvod.com/obj/1080p.mp4",
+                                "access": "direct",
+                                "browser_fetch": "allowed",
+                                "fallback_urls": [
+                                    "https://v5-dy-ov-experiment.zjcdn.com/obj/fallback.mp4"
+                                ],
+                            },
+                            {
+                                "id": "s-zj",
+                                "url": "https://v5-hl-mly-ov.zjcdn.com/obj/1080p.mp4",
+                                "access": "direct",
+                                "browser_fetch": "allowed",
+                            },
+                            {
+                                "id": "s-exp-1",
+                                "url": "https://v5-dy-ov-experiment.zjcdn.com/obj/1.mp4",
+                                "access": "direct",
+                            },
+                            {
+                                "id": "s-exp-2",
+                                "url": "https://v3-dy-ov-experiment.zjcdn.com/obj/2.mp4",
+                                "access": "direct",
+                                "browser_fetch": "unknown",
+                            },
+                            {
+                                "id": "s-exp-3",
+                                "url": "https://v5-dy-ov-experiment.zjcdn.com/obj/3.mp4",
+                                "access": "direct",
+                            },
+                            {
+                                "id": "s-exp-4",
+                                "url": "https://v9-dy-ov-experiment.zjcdn.com/obj/4.mp4",
+                                "access": "direct",
+                            },
+                        ]
+                    )
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = prod_repro_handler
+            rc, out, err = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "direct_markers",
+                    "--platforms",
+                    "douyin",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc, 0, msg=err or out)
+            by_id = {c["id"]: c for c in json.loads(out)["checks"]}
+            self.assertEqual(by_id["direct_markers:douyin"]["status"], "PASS")
+            self.assertIn(
+                "2/6 variant sources (4 excluded withheld)",
+                by_id["direct_markers:douyin"]["note"],
+            )
+
+            # 5. Negative regression guard: experiment host illegally marked browser_fetch='allowed' -> FAIL
+            def illegal_experiment_allowed_handler(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "douyin":
+                    return 200, make_douyin_payload(
+                        [
+                            {
+                                "id": "s-vod",
+                                "url": "https://v26-cold.douyinvod.com/obj/1080p.mp4",
+                                "access": "direct",
+                                "browser_fetch": "allowed",
+                            },
+                            {
+                                "id": "s-exp-bad",
+                                "url": "https://v5-dy-ov-experiment.zjcdn.com/obj/bad.mp4",
+                                "access": "direct",
+                                "browser_fetch": "allowed",
+                            },
+                        ]
+                    )
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = illegal_experiment_allowed_handler
+            rc2, out2, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "direct_markers",
+                    "--platforms",
+                    "douyin",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc2, 1)
+            by_id2 = {c["id"]: c for c in json.loads(out2)["checks"]}
+            self.assertEqual(by_id2["direct_markers:douyin"]["status"], "FAIL")
+            self.assertIn(
+                "illegally marked browser_fetch='allowed' on 1 excluded CDN sources",
+                by_id2["direct_markers:douyin"]["note"],
+            )
+
+            # 6. Healthy non-experiment zjcdn missing browser_fetch='allowed' still FAILS
+            def unmarked_healthy_zjcdn_handler(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "douyin":
+                    return 200, make_douyin_payload(
+                        [
+                            {
+                                "id": "s-vod",
+                                "url": "https://v26-cold.douyinvod.com/obj/1080p.mp4",
+                                "access": "direct",
+                                "browser_fetch": "allowed",
+                            },
+                            {
+                                "id": "s-zj-unmarked",
+                                "url": "https://v5-hl-mly-ov.zjcdn.com/obj/unmarked.mp4",
+                                "access": "direct",
+                            },
+                        ]
+                    )
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = unmarked_healthy_zjcdn_handler
+            rc3, out3, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "direct_markers",
+                    "--platforms",
+                    "douyin",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc3, 1)
+            by_id3 = {c["id"]: c for c in json.loads(out3)["checks"]}
+            self.assertEqual(by_id3["direct_markers:douyin"]["status"], "FAIL")
+            self.assertIn(
+                "missing browser_fetch='allowed' on 1 verified CDN sources",
+                by_id3["direct_markers:douyin"]["note"],
+            )
+
+            # 7. Non-zjcdn host with '-ov-experiment.' substring is NOT excluded (must still require allowed)
+            def unmarked_douyinvod_experiment_handler(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "douyin":
+                    return 200, make_douyin_payload(
+                        [
+                            {
+                                "id": "s-vod",
+                                "url": "https://v26-cold.douyinvod.com/obj/1080p.mp4",
+                                "access": "direct",
+                                "browser_fetch": "allowed",
+                            },
+                            {
+                                "id": "s-vod-exp",
+                                "url": "https://v5-dy-ov-experiment.douyinvod.com/obj/unmarked.mp4",
+                                "access": "direct",
+                            },
+                        ]
+                    )
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = unmarked_douyinvod_experiment_handler
+            rc4, out4, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "direct_markers",
+                    "--platforms",
+                    "douyin",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc4, 1)
+            by_id4 = {c["id"]: c for c in json.loads(out4)["checks"]}
+            self.assertEqual(by_id4["direct_markers:douyin"]["status"], "FAIL")
+            self.assertIn(
+                "missing browser_fetch='allowed' on 1 verified CDN sources",
+                by_id4["direct_markers:douyin"]["note"],
+            )
+
+            # 8. Only excluded experiment hosts (0 healthy allowed sources) still FAILS
+            def only_excluded_handler(sample_url: str, _rec: dict):
+                plat = srv.detect_platform(sample_url)
+                if plat == "douyin":
+                    return 200, make_douyin_payload(
+                        [
+                            {
+                                "id": "s-exp-only",
+                                "url": "https://v5-dy-ov-experiment.zjcdn.com/obj/only.mp4",
+                                "access": "direct",
+                            }
+                        ]
+                    )
+                return 200, make_envelope(plat)
+
+            srv.custom_parse_handler = only_excluded_handler
+            rc5, out5, _ = self._run_cli(
+                [
+                    "--base-url",
+                    srv.base_url,
+                    "--only",
+                    "direct_markers",
+                    "--platforms",
+                    "douyin",
+                    "--format",
+                    "json",
+                ],
+                clock,
+            )
+            self.assertEqual(rc5, 1)
+            by_id5 = {c["id"]: c for c in json.loads(out5)["checks"]}
+            self.assertEqual(by_id5["direct_markers:douyin"]["status"], "FAIL")
+            self.assertIn(
+                "had 0 https:// sources with browser_fetch='allowed'",
+                by_id5["direct_markers:douyin"]["note"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

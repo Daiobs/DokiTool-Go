@@ -50,6 +50,9 @@
         ".douyinvod.com",
         ".zjcdn.com"
       ],
+      "excluded_host_suffixes": [
+        "-ov-experiment.zjcdn.com"
+      ],
       "require_all_direct_https": false
     },
     "xiaohongshu": {
