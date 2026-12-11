@@ -176,9 +176,9 @@ func (w *PullWorker) supportedTasksHeader() string {
 		return ""
 	}
 	if w.detail != nil {
-		return TaskDouyin + "," + TaskBilibili
+		return TaskDouyin + "," + TaskBilibili + "," + TaskBilibiliBVID
 	}
-	return TaskBilibili
+	return TaskBilibili + "," + TaskBilibiliBVID
 }
 
 func (w *PullWorker) post(ctx context.Context, path string, body []byte, timeout time.Duration) (fetch.Response, error) {
@@ -256,17 +256,21 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 	}
 	switch job.Protocol {
 	case 0:
-		if job.TaskType != "" || job.AwemeID != "" || job.BVID != "" || job.CID != 0 || !ValidVideoID(job.VideoID) {
+		if job.TaskType != "" || job.AwemeID != "" || job.BVID != "" || job.CID != 0 || job.Part != 0 || !ValidVideoID(job.VideoID) {
 			return false, errUnavailable
 		}
 	case ProtocolV2:
 		switch job.TaskType {
 		case "", TaskDouyin:
-			if w.detail == nil || job.VideoID != "" || job.BVID != "" || job.CID != 0 || !douyin.ValidAwemeID(job.AwemeID) {
+			if w.detail == nil || job.VideoID != "" || job.BVID != "" || job.CID != 0 || job.Part != 0 || !douyin.ValidAwemeID(job.AwemeID) {
 				return false, errUnavailable
 			}
 		case TaskBilibili:
-			if w.bilibili == nil || job.VideoID != "" || job.AwemeID != "" || !bilibili.ValidBVID(job.BVID) || !bilibili.ValidCID(job.CID) {
+			if w.bilibili == nil || job.VideoID != "" || job.AwemeID != "" || job.Part != 0 || !bilibili.ValidBVID(job.BVID) || !bilibili.ValidCID(job.CID) {
+				return false, errUnavailable
+			}
+		case TaskBilibiliBVID:
+			if w.bilibili == nil || job.VideoID != "" || job.AwemeID != "" || job.CID != 0 || !bilibili.ValidBVID(job.BVID) || !bilibili.ValidPart(job.Part) {
 				return false, errUnavailable
 			}
 		default:
@@ -336,11 +340,19 @@ func (w *PullWorker) runOnce(ctx context.Context) (bool, error) {
 		}
 		return true, nil
 	case ProtocolV2:
-		if job.TaskType == TaskBilibili {
+		if job.TaskType == TaskBilibili || job.TaskType == TaskBilibiliBVID {
 			leaseBudget = min(remaining, BilibiliTimeout)
 			lease, cancel := context.WithTimeout(execParent, leaseBudget)
 			defer cancel()
-			out, playErr := resolveBilibili(lease, w.bilibili, job.BVID, job.CID, w.bilibiliDASH)
+			var (
+				out     *bilibili.ShanghaiPlay
+				playErr error
+			)
+			if job.TaskType == TaskBilibiliBVID {
+				out, playErr = resolveBilibiliByBVID(lease, w.bilibili, job.BVID, job.Part, w.bilibiliDASH)
+			} else {
+				out, playErr = resolveBilibili(lease, w.bilibili, job.BVID, job.CID, w.bilibiliDASH)
+			}
 			if err := lease.Err(); err != nil {
 				return true, err
 			}

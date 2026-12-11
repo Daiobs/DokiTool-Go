@@ -21,11 +21,12 @@ const desktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 var notePath = regexp.MustCompile(`/(?:discovery/item|explore|item|note|user/profile/[a-zA-Z0-9]+)/([a-zA-Z0-9]+)(?:/|$)`)
 var authority = regexp.MustCompile(`(?i)^https?://[^/?#]+`)
 
-// defaultCDNHedgeDelay stays above typical healthy Tokyo->CN single-CDN probe
-// completion (~300-650ms) so healthy primary (qn) responses incur 1.0x upstream
-// cost with zero fan-out amplification, while blackholed CDNs hedge promptly.
+// defaultCDNHedgeDelay balances single-CDN efficiency against cross-border
+// Tokyo->CN `qn` stalls: fast healthy `qn` probes still finish in 1.0x cost,
+// while stalled/throttled `qn` mirrors hedge to `al`/`qc` after 280ms (bounded
+// to maxConcurrentCDNProbes=2 and immediately downgraded on HTTP 429).
 const (
-	defaultCDNHedgeDelay   = 750 * time.Millisecond
+	defaultCDNHedgeDelay   = 280 * time.Millisecond
 	defaultCDNProbeTimeout = 10 * time.Second
 )
 

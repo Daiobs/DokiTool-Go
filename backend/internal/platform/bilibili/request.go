@@ -59,6 +59,20 @@ func viewRequest(bvid string, timeout time.Duration) fetch.Request {
 	return apiRequest("bilibili-view", "https://api.bilibili.com/x/web-interface/view?bvid="+bvid, timeout)
 }
 
+func shanghaiViewRequest(bvid string, timeout time.Duration) fetch.Request {
+	return fetch.Request{
+		URL:    "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid,
+		Method: http.MethodGet,
+		Header: browserAPIHeaders(),
+		Policy: fetch.Policy{
+			Purpose:    "bilibili-view",
+			AllowedURL: AllowedAPIURL,
+			Timeout:    timeout,
+			MaxBytes:   8 << 20,
+		},
+	}
+}
+
 func browserAPIHeaders() http.Header {
 	return http.Header{
 		"User-Agent":      {desktopUA},

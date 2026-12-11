@@ -98,22 +98,39 @@ func (p *Probe) Originals(parent context.Context, rawURL string) ([]unified.Obje
 	}
 	r := reader{probe: p, ctx: ctx, original: true, entryHost: entry.Hostname()}
 	var results []unified.Object
+	var firstAudibleHighRes unified.Object
+	var firstObjectPath string
+	var firstSize int64
 	for attempt := 0; attempt < 2 && ctx.Err() == nil && r.requests < MaxRequests && MaxBytes-r.bytes > prefixBytes; attempt++ {
 		r.size = 0
 		r.objectPath = ""
-		value, err := r.inspect(rawURL, parent)
+		var (
+			value unified.Object
+			err   error
+		)
+		if attempt == 1 && firstAudibleHighRes != nil {
+			value, err = r.inspectMirrorPrefix(rawURL, parent, firstAudibleHighRes, firstObjectPath, firstSize)
+		} else {
+			value, err = r.inspect(rawURL, parent)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if value != nil && value["prefix_sha256"] != nil {
 			results = append(results, value)
 		}
-		// Short-circuit attempt 2 only when attempt 1 validly parsed an audible,
-		// fingerprinted MP4 moov from a redirected CDN object and proved the stream
-		// is strictly sub-4K; silent/unparsed/error/changed-object/redispatch/
-		// oversized/4K cases still exercise the full 2-dispatch budget.
-		if attempt == 0 && confirmedSub4KOriginal(value, rawURL) {
-			break
+		if attempt == 0 {
+			if confirmed, highRes := classifyConfirmedOriginal(value, rawURL); confirmed {
+				if !highRes {
+					// Strictly <=1080p audible fingerprinted originals short-circuit after attempt 1.
+					break
+				}
+				// Confirmed audible 2K/4K originals skip redundant cold-storage tail moov reads
+				// on attempt 2 and verify the failover mirror via 64 KiB prefix_sha256 + objectPath + size.
+				firstAudibleHighRes = value
+				firstObjectPath = r.objectPath
+				firstSize = r.size
+			}
 		}
 	}
 	return results, parent.Err()
@@ -135,26 +152,65 @@ func IsHighResOriginalDimensions(w, h int64) bool {
 	return shortEdge >= 1440 || (longEdge >= 2560 && shortEdge >= 1080)
 }
 
-func confirmedSub4KOriginal(value unified.Object, rawURL string) bool {
+func classifyConfirmedOriginal(value unified.Object, rawURL string) (confirmed bool, highRes bool) {
 	if value == nil || unified.Str(value["url"]) == "" || unified.Str(value["url"]) == rawURL {
-		return false
+		return false, false
 	}
 	if len(unified.Str(value["prefix_sha256"])) != 64 {
-		return false
+		return false, false
 	}
 	meta := unified.Map(value["metadata"])
 	if meta == nil || meta["metadata_source"] != "mp4" || meta["has_audio"] != true {
-		return false
+		return false, false
 	}
 	w, wOK := unified.PHPInt(meta["width"])
 	h, hOK := unified.PHPInt(meta["height"])
 	if !wOK || !hOK || w <= 0 || h <= 0 || max(w, h) > 16384 {
-		return false
+		return false, false
 	}
-	// Strictly <=1080p originals (including sub-1080p extreme aspect-ratio strips
-	// such as 2560x480) short-circuit after attempt 1; genuine >1080p originals
-	// keep the 2-dispatch budget.
-	return !IsHighResOriginalDimensions(w, h)
+	return true, IsHighResOriginalDimensions(w, h)
+}
+
+func confirmedSub4KOriginal(value unified.Object, rawURL string) bool {
+	confirmed, highRes := classifyConfirmedOriginal(value, rawURL)
+	return confirmed && !highRes
+}
+
+// inspectMirrorPrefix verifies a second CDN mirror for an already-confirmed audible
+// 2K/4K original using a single bounded 0..64 KiB Range read (zero cold-storage tail
+// moov seeks), requiring exact storage object path, total byte size, and SHA-256
+// prefix parity before reusing the verified metadata.
+func (r *reader) inspectMirrorPrefix(
+	rawURL string,
+	parent context.Context,
+	first unified.Object,
+	firstObjectPath string,
+	firstSize int64,
+) (unified.Object, error) {
+	firstPrefix := unified.Str(first["prefix_sha256"])
+	if firstObjectPath == "" || firstSize <= 0 || len(firstPrefix) != 64 {
+		return nil, nil
+	}
+	current := rawURL
+	prefix := r.read(&current, 0, prefixBytes)
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	if len(prefix) < 16 || string(prefix[4:8]) != "ftyp" || current == "" || current == rawURL {
+		return nil, nil
+	}
+	if r.size != firstSize || r.objectPath != firstObjectPath {
+		return nil, nil
+	}
+	digest := sha256.Sum256(prefix)
+	if hex.EncodeToString(digest[:]) != firstPrefix {
+		return nil, nil
+	}
+	return unified.Object{
+		"url":           current,
+		"metadata":      unified.Clone(unified.Map(first["metadata"])),
+		"prefix_sha256": firstPrefix,
+	}, nil
 }
 
 func (r *reader) inspect(rawURL string, parent context.Context) (unified.Object, error) {

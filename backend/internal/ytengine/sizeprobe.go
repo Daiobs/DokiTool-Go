@@ -15,9 +15,12 @@ import (
 )
 
 const (
-	sizeProbeTotalTimeout = 1500 * time.Millisecond
-	sizeProbeConcurrency  = 4
-	maxProbedURLs         = 12
+	// sizeProbeTotalTimeout bounds post-extract HTTP Range size probing so a
+	// slow or Range-unresponsive CDN never adds >350ms to cold parse latency
+	// while still populating exact sizes for fast nearby CDNs.
+	sizeProbeTotalTimeout = 350 * time.Millisecond
+	sizeProbeConcurrency  = 6
+	maxProbedURLs         = 8
 	maxProbeBodyBytes     = 4096
 )
 

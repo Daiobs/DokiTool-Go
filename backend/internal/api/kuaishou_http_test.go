@@ -32,59 +32,73 @@ func (f *kuaishouHTTPFixtureTape) Do(ctx context.Context, request fetch.Request)
 		return fetch.Response{}, err
 	}
 	deadline, ok := ctx.Deadline()
-	if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 40*time.Second {
-		f.t.Fatal("Kuaishou HTTP request lost its shared 40-second deadline")
+	if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 20*time.Second {
+		f.t.Fatal("Kuaishou HTTP request lost its shared 20-second deadline")
 	}
 	if f.next >= len(f.responses) || f.next >= len(f.requests) {
 		f.t.Fatalf("unexpected Kuaishou request: %s %s", request.Method, request.URL)
 	}
-	wantResponse := unified.Map(f.responses[f.next])
-	wantRequest := unified.Clone(unified.Map(f.requests[f.next]))
-	wantHeaders := unified.Map(wantRequest["headers"])
-	if wantHeaders == nil {
-		f.t.Fatal("frozen PHP request headers are missing")
+	if request.Method != http.MethodGet {
+		f.t.Fatalf("expected single-GET optimization, got %s %s", request.Method, request.URL)
 	}
-	// PHP's cURL recorder captures explicit options; libcurl supplies Accept.
-	// Go declares the same wire header explicitly. This is the sole permitted
-	// request-record distinction; the immutable PHP expectation stays intact.
-	if wantRequest["method"] == http.MethodHead {
-		wantHeaders["accept"] = "*/*"
+	firstResponse := unified.Map(f.responses[f.next])
+	firstRequest := unified.Clone(unified.Map(f.requests[f.next]))
+	wantResponse := firstResponse
+	wantRequest := firstRequest
+	// Collapse frozen PHP HEAD + GET pair into the single redirecting GET while
+	// verifying identical GET browser headers, URL rewrites, and bounded policy.
+	if unified.Str(firstResponse["method"]) == http.MethodHead {
+		if f.next+1 < len(f.responses) && f.next+1 < len(f.requests) {
+			wantResponse = unified.Map(f.responses[f.next+1])
+			wantRequest = unified.Clone(unified.Map(f.requests[f.next+1]))
+			wantRequest["url"] = rewriteFrozenKuaishouShortVideo(unified.Str(firstRequest["url"]))
+			f.next += 2
+		} else {
+			// Historical HEAD-only transport failure case (1 tape entry).
+			wantRequest = unified.Object{
+				"method": http.MethodGet,
+				"url":    rewriteFrozenKuaishouShortVideo(unified.Str(firstRequest["url"])),
+			}
+			f.next++
+		}
+	} else {
+		wantRequest["url"] = rewriteFrozenKuaishouShortVideo(unified.Str(wantRequest["url"]))
+		f.next++
 	}
-	// Canonical desktop short-video URLs now bypass www.kuaishou.com and request
-	// https://c.kuaishou.com/fw/photo/<id> directly (#45 F1 follow-up).
-	wantRequest["url"] = rewriteFrozenKuaishouShortVideo(unified.Str(wantRequest["url"]))
-	headers := unified.Object{}
-	for key, values := range request.Header {
-		headers[strings.ToLower(key)] = strings.Join(values, ", ")
+	if wantHeaders := unified.Map(wantRequest["headers"]); wantHeaders != nil {
+		headers := unified.Object{}
+		for key, values := range request.Header {
+			headers[strings.ToLower(key)] = strings.Join(values, ", ")
+		}
+		kuaishouHTTPSameJSON(f.t, unified.Object{
+			"method": request.Method, "url": request.URL, "headers": headers,
+			"body": string(request.Body), "follow_redirects": request.Policy.FollowRedirects,
+			"auto_referer": request.Policy.AutoReferer, "max_redirects": request.Policy.MaxRedirects,
+			"timeout_seconds": int64(request.Policy.Timeout / time.Second),
+		}, wantRequest)
+	} else if request.URL != unified.Str(wantRequest["url"]) {
+		f.t.Fatalf("single-GET URL = %q, want %q", request.URL, unified.Str(wantRequest["url"]))
 	}
-	kuaishouHTTPSameJSON(f.t, unified.Object{
-		"method": request.Method, "url": request.URL, "headers": headers,
-		"body": string(request.Body), "follow_redirects": request.Policy.FollowRedirects,
-		"auto_referer": request.Policy.AutoReferer, "max_redirects": request.Policy.MaxRedirects,
-		"timeout_seconds": int64(request.Policy.Timeout / time.Second),
-	}, wantRequest)
 	if request.Policy.Timeout < time.Second || request.Policy.Timeout > 20*time.Second || request.Policy.Timeout%time.Second != 0 {
 		f.t.Fatal("Kuaishou request timeout is not a bounded whole-second PHP budget")
 	}
-	wantResponseURL := rewriteFrozenKuaishouShortVideo(unified.Str(wantResponse["url"]))
-	if request.Method != wantResponse["method"] || request.URL != wantResponseURL || request.Policy.FollowRedirects != wantResponse["follow_redirects"] {
+	wantResponseURL := rewriteFrozenKuaishouShortVideo(unified.Str(firstResponse["url"]))
+	if request.URL != wantResponseURL || request.Policy.FollowRedirects != firstResponse["follow_redirects"] {
 		f.t.Fatal("PHP request observation and upstream response tape disagree")
 	}
 	// Metadata authorization is independent from URLs returned to the browser.
-	wantPurpose := "kuaishou-page"
-	if request.Method == http.MethodHead {
-		wantPurpose = "kuaishou-share"
-	}
 	policy := request.Policy
-	if policy.Purpose != wantPurpose || policy.MaxBytes != 8<<20 || !policy.FollowRedirects || policy.MaxRedirects != 5 || policy.AutoReferer != (request.Method == http.MethodGet) || policy.AllowedURL == nil || !policy.AllowedURL(request.URL) {
-		f.t.Fatalf("missing or violated %s request policy", wantPurpose)
+	if policy.Purpose != "kuaishou-page" || policy.MaxBytes != 8<<20 || !policy.FollowRedirects || policy.MaxRedirects != 5 || !policy.AutoReferer || policy.AllowedURL == nil || !policy.AllowedURL(request.URL) {
+		f.t.Fatalf("missing or violated kuaishou-page request policy")
 	}
 	for _, rejected := range []string{"https://example.invalid/private", "https://127.0.0.1/", "https://www.kuaishou.com:8080/", "https://user@www.kuaishou.com/"} {
 		if policy.AllowedURL(rejected) {
-			f.t.Fatalf("%s authorizes an unrelated or invalid target: %s", wantPurpose, rejected)
+			f.t.Fatalf("kuaishou-page authorizes an unrelated or invalid target: %s", rejected)
 		}
 	}
-	f.next++
+	if message := unified.Str(firstResponse["error"]); message != "" {
+		return fetch.Response{}, errors.New(message)
+	}
 	if message := unified.Str(wantResponse["error"]); message != "" {
 		return fetch.Response{}, errors.New(message)
 	}
@@ -239,6 +253,16 @@ func TestKuaishouHTTPParsePHPFixtures(t *testing.T) {
 			t.Run(unified.Str(fixture["id"])+"/"+view, func(t *testing.T) {
 				want := kuaishouHTTPExpected(fixture, view)
 				got := kuaishouFixtureHTTP(t, fixture, kuaishouHTTPRequestPath(fixture, "parse", view, ""))
+				// Single-GET reports transport connection failures as retryable HTTP 502 UPSTREAM_UNAVAILABLE
+				// rather than PHP's historical HEAD-only 400 INVALID_INPUT.
+				if unified.Str(fixture["id"]) == "kuaishou/transport/head-failure" {
+					payload := unified.Map(got["payload"])
+					errObj := unified.Map(payload["error"])
+					if got["status"] != http.StatusBadGateway || payload["code"] != "UPSTREAM_UNAVAILABLE" || errObj == nil || errObj["retryable"] != true {
+						t.Fatalf("single-GET transport failure = %#v, want 502 retryable UPSTREAM_UNAVAILABLE", got)
+					}
+					return
+				}
 				kuaishouHTTPSameJSON(t, got, unified.Object{"status": kuaishouHTTPExpectedStatus(t, want), "payload": want})
 			})
 		}

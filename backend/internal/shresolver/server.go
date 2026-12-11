@@ -34,8 +34,9 @@ const (
 	// UnknownWorkerVersion labels workers that omit or send an invalid X-DokiTool-Shanghai-Version.
 	UnknownWorkerVersion = "unknown"
 
-	TaskDouyin   = "douyin"
-	TaskBilibili = "bilibili"
+	TaskDouyin       = "douyin"
+	TaskBilibili     = "bilibili"
+	TaskBilibiliBVID = "bilibili_bvid"
 
 	// ProbeTimeout bounds a standalone v1 two-dispatch original MP4 probe.
 	// In v2, resolveWork applies the tighter WorkResolveTimeout sub-budget so
@@ -260,6 +261,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		AwemeID  string `json:"aweme_id"`
 		BVID     string `json:"bvid"`
 		CID      int64  `json:"cid"`
+		Part     int64  `json:"part"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
 	decoder.DisallowUnknownFields()
@@ -269,7 +271,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Protocol {
 	case 0:
-		if req.TaskType != "" || req.AwemeID != "" || req.BVID != "" || req.CID != 0 || !ValidVideoID(req.VideoID) {
+		if req.TaskType != "" || req.AwemeID != "" || req.BVID != "" || req.CID != 0 || req.Part != 0 || !ValidVideoID(req.VideoID) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -283,7 +285,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case ProtocolV2:
 		switch req.TaskType {
 		case "", TaskDouyin:
-			if s.detail == nil || req.VideoID != "" || req.BVID != "" || req.CID != 0 || !douyin.ValidAwemeID(req.AwemeID) {
+			if s.detail == nil || req.VideoID != "" || req.BVID != "" || req.CID != 0 || req.Part != 0 || !douyin.ValidAwemeID(req.AwemeID) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -295,7 +297,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(out)
 		case TaskBilibili:
-			if req.VideoID != "" || req.AwemeID != "" || !bilibili.ValidBVID(req.BVID) || !bilibili.ValidCID(req.CID) {
+			if req.VideoID != "" || req.AwemeID != "" || req.Part != 0 || !bilibili.ValidBVID(req.BVID) || !bilibili.ValidCID(req.CID) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -304,6 +306,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			out, err := resolveBilibili(r.Context(), s.bilibili, req.BVID, req.CID, s.bilibiliDASH)
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(out)
+		case TaskBilibiliBVID:
+			if req.VideoID != "" || req.AwemeID != "" || req.CID != 0 || !bilibili.ValidBVID(req.BVID) || !bilibili.ValidPart(req.Part) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if s.bilibili == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			out, err := resolveBilibiliByBVID(r.Context(), s.bilibili, req.BVID, req.Part, s.bilibiliDASH)
 			if err != nil {
 				w.WriteHeader(http.StatusBadGateway)
 				return
@@ -322,14 +340,39 @@ func resolveBilibili(ctx context.Context, bilibiliExec fetch.Executor, bvid stri
 	if bilibiliExec == nil {
 		return nil, errUnavailable
 	}
+	playCtx, cancel, err := bilibiliResolveContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	return bilibili.FetchShanghaiPlayWithOptions(playCtx, wrapBilibiliExecutor(bilibiliExec), bvid, cid, bilibili.ShanghaiPlayOptions{
+		EnableDASH: enableDASH,
+	})
+}
+
+func resolveBilibiliByBVID(ctx context.Context, bilibiliExec fetch.Executor, bvid string, part int64, enableDASH bool) (*bilibili.ShanghaiPlay, error) {
+	if bilibiliExec == nil {
+		return nil, errUnavailable
+	}
+	playCtx, cancel, err := bilibiliResolveContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	return bilibili.FetchShanghaiPlayByBVIDWithOptions(playCtx, wrapBilibiliExecutor(bilibiliExec), bvid, part, bilibili.ShanghaiPlayOptions{
+		EnableDASH: enableDASH,
+	})
+}
+
+func bilibiliResolveContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	playBudget := BilibiliResolveTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return nil, context.DeadlineExceeded
+			return nil, nil, context.DeadlineExceeded
 		}
 		reserve := min(bilibiliResultReserve, remaining/3)
 		if capped := remaining - reserve; capped < playBudget {
@@ -337,10 +380,7 @@ func resolveBilibili(ctx context.Context, bilibiliExec fetch.Executor, bvid stri
 		}
 	}
 	playCtx, cancel := context.WithTimeout(ctx, playBudget)
-	defer cancel()
-	return bilibili.FetchShanghaiPlayWithOptions(playCtx, wrapBilibiliExecutor(bilibiliExec), bvid, cid, bilibili.ShanghaiPlayOptions{
-		EnableDASH: enableDASH,
-	})
+	return playCtx, cancel, nil
 }
 
 func resolveWork(ctx context.Context, detailExec fetch.Executor, p originalProbe, awemeID string) (WorkResponse, error) {

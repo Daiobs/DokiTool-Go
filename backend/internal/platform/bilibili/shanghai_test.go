@@ -1002,3 +1002,124 @@ func TestShanghaiAwaitBudgetAnchoredAndBidirectionalTradeoff(t *testing.T) {
 		}
 	})
 }
+
+type parallelBVIDTestResolver struct {
+	bvidStarted  chan struct{}
+	bvidStartOne sync.Once
+	bvidCalls    atomic.Int32
+	cidCalls     atomic.Int32
+	play         *ShanghaiPlay
+	matched      atomic.Bool
+	finishCalled atomic.Bool
+}
+
+func (r *parallelBVIDTestResolver) BilibiliEnabled() bool        { return true }
+func (r *parallelBVIDTestResolver) SupportsBilibiliByBVID() bool { return true }
+func (r *parallelBVIDTestResolver) ResolveBilibili(_ context.Context, _ string, _ int64) (*ShanghaiPlay, error) {
+	r.cidCalls.Add(1)
+	return r.play, nil
+}
+func (r *parallelBVIDTestResolver) ResolveBilibiliPending(_ context.Context, _ string, _ int64) (*ShanghaiPlay, func(bool), error) {
+	r.cidCalls.Add(1)
+	return r.play, func(m bool) {
+		r.finishCalled.Store(true)
+		r.matched.Store(m)
+	}, nil
+}
+func (r *parallelBVIDTestResolver) ResolveBilibiliByBVIDPending(_ context.Context, _ string, _ int64) (*ShanghaiPlay, func(bool), error) {
+	r.bvidCalls.Add(1)
+	if r.bvidStarted != nil {
+		r.bvidStartOne.Do(func() { close(r.bvidStarted) })
+	}
+	return r.play, func(m bool) {
+		r.finishCalled.Store(true)
+		r.matched.Store(m)
+	}, nil
+}
+
+func TestBilibiliEarlyParallelShanghaiByBVIDAndCIDBinding(t *testing.T) {
+	const bvid = "BV1uv411q7Mv"
+	const cid int64 = 1001
+	const now int64 = 1765450000
+	const exp int64 = 1765457200
+	path := "/upgcxcode/12/34/1001/1001-1-80.mp4"
+	jpURL := "https://upos-hz-mirrorakam.akamaized.net" + path + "?deadline=1765457200"
+	shURL := "https://upos-sz-mirrorcos.bilivideo.com" + path + "?deadline=1765457200"
+
+	viewBody := `{"code":0,"data":{"bvid":"BV1uv411q7Mv","title":"Demo","owner":{"name":"Author"},"pages":[{"page":1,"cid":1001,"part":"P1","duration":60}]}}`
+	playBody := `{"code":0,"data":{"quality":80,"durl":[{"url":"` + jpURL + `","size":123456,"length":60000}]}}`
+
+	// 1. Cold /view miss: Shanghai ResolveBilibiliByBVIDPending MUST start BEFORE Tokyo's /view returns
+	//    (proven by Tokyo /view waiting on bvidStarted synchronization barrier!).
+	t.Run("cold_view_runs_shanghai_in_parallel_and_warm_view_cache_reuses_cid", func(t *testing.T) {
+		res := &parallelBVIDTestResolver{
+			bvidStarted: make(chan struct{}),
+			play: &ShanghaiPlay{
+				BVID:        bvid,
+				CID:         cid,
+				DURLQuality: 80,
+				DURLPieces:  []ShanghaiDURLPiece{{URLs: []string{shURL}}},
+			},
+		}
+		exec := shanghaiTestExecutor(func(ctx context.Context, req fetch.Request) (fetch.Response, error) {
+			if strings.Contains(req.URL, "/x/web-interface/view") {
+				select {
+				case <-res.bvidStarted:
+				case <-time.After(1 * time.Second):
+					return fetch.Response{}, errors.New("Shanghai bilibili_bvid did not start before Tokyo /view returned")
+				case <-ctx.Done():
+					return fetch.Response{}, ctx.Err()
+				}
+				return fetch.Response{StatusCode: http.StatusOK, Body: []byte(viewBody)}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusOK, Body: []byte(playBody)}, nil
+		})
+		p := NewWithShanghai(exec, res).WithViewCache(5*time.Minute, 64)
+
+		// Cold parse -> triggers ResolveBilibiliByBVIDPending in parallel with /view.
+		out1, err := p.Parse(context.Background(), "https://www.bilibili.com/video/"+bvid, now)
+		if err != nil || out1["code"] != "OK" {
+			t.Fatalf("cold Parse failed: err=%v out=%+v", err, out1)
+		}
+		if res.bvidCalls.Load() != 1 || res.cidCalls.Load() != 0 || !res.matched.Load() {
+			t.Fatalf("expected 1 bvid call, 0 cid calls, matched=true; got bvid=%d cid=%d matched=%v",
+				res.bvidCalls.Load(), res.cidCalls.Load(), res.matched.Load())
+		}
+
+		// Warm parse (viewCache hit!) -> skips redundant domestic /view and calls ResolveBilibiliPending(bvid, cid).
+		out2, err := p.Parse(context.Background(), "https://www.bilibili.com/video/"+bvid, now)
+		if err != nil || out2["code"] != "OK" {
+			t.Fatalf("warm Parse failed: err=%v out=%+v", err, out2)
+		}
+		if res.bvidCalls.Load() != 1 || res.cidCalls.Load() != 1 {
+			t.Fatalf("expected warm viewCache hit to use cid path directly: bvid=%d cid=%d", res.bvidCalls.Load(), res.cidCalls.Load())
+		}
+	})
+
+	// 2. If Shanghai returns a mismatched CID, variantsWithOptions rejects it fail-closed.
+	t.Run("cid_mismatch_rejected_fail_closed", func(t *testing.T) {
+		res := &parallelBVIDTestResolver{
+			play: &ShanghaiPlay{
+				BVID:        bvid,
+				CID:         9999, // mismatch vs Tokyo's authoritative cid=1001
+				DURLQuality: 80,
+				DURLPieces:  []ShanghaiDURLPiece{{URLs: []string{shURL}}},
+			},
+		}
+		exec := shanghaiTestExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			if strings.Contains(req.URL, "/x/web-interface/view") {
+				return fetch.Response{StatusCode: http.StatusOK, Body: []byte(viewBody)}, nil
+			}
+			return fetch.Response{StatusCode: http.StatusOK, Body: []byte(playBody)}, nil
+		})
+		p := NewWithShanghai(exec, res)
+		out, err := p.Parse(context.Background(), "https://www.bilibili.com/video/"+bvid, now)
+		if err != nil || out["code"] != "OK" {
+			t.Fatalf("Parse with mismatched Shanghai CID should gracefully fall back to JP route: err=%v out=%+v", err, out)
+		}
+		if !res.finishCalled.Load() || res.matched.Load() {
+			t.Fatalf("expected finish(false) on CID mismatch: finishCalled=%v matched=%v", res.finishCalled.Load(), res.matched.Load())
+		}
+		_ = exp
+	})
+}

@@ -2167,12 +2167,16 @@ class SmokeRunner:
     def check_douyin_domestic(self) -> CheckResult:
         sample_key = str(self.samples.get("douyin_domestic_key") or "douyin")
 
-        def assert_douyinvod(_payload: dict[str, Any], hosts: list[str]) -> str:
+        def assert_douyinvod(payload: dict[str, Any], hosts: list[str]) -> str:
             domestic = [
                 h for h in hosts if h == "douyinvod.com" or h.endswith(".douyinvod.com")
             ]
             if not domestic:
                 raise AssertionError("no *.douyinvod.com domestic media hostname present")
+            max_w, max_h = _extract_max_video_resolution(payload)
+            if max_w > 0 and max_h > 0:
+                hi_tag = "2K/4K" if _is_high_res_2k4k(max_w, max_h) else "sub-2K"
+                return f"domestic douyinvod.com hosts={len(domestic)}, max_res={max_w}x{max_h} ({hi_tag})"
             return f"domestic douyinvod.com hosts={len(domestic)}"
 
         return self._run_parse_check(
@@ -2734,7 +2738,24 @@ class SmokeRunner:
                     results.append(self.check_rate_limit())
 
         sanitized_items = [item.to_sanitized_dict() for item in results]
-        summary = {
+        cold_latency_advisories: list[dict[str, Any]] = []
+        for item in sanitized_items:
+            if item["status"] != "PASS":
+                continue
+            advisory = evaluate_cold_latency_advisory(
+                self.samples,
+                item["id"],
+                int(item["elapsed_ms"]),
+                str(item.get("note") or ""),
+            )
+            if advisory is not None:
+                cold_latency_advisories.append(advisory)
+                tag = (
+                    f"[SLO_ADVISORY: {advisory['elapsed_ms']}ms > "
+                    f"{advisory['tier']}:{advisory['budget_ms']}ms]"
+                )
+                item["note"] = f"{item['note']} {tag}".strip()
+        summary: dict[str, Any] = {
             "total": len(sanitized_items),
             "pass": sum(1 for item in sanitized_items if item["status"] == "PASS"),
             "warn": sum(1 for item in sanitized_items if item["status"] == "WARN"),
@@ -2742,6 +2763,8 @@ class SmokeRunner:
             "fail": sum(1 for item in sanitized_items if item["status"] == "FAIL"),
             "skip": sum(1 for item in sanitized_items if item["status"] == "SKIP"),
         }
+        if cold_latency_advisories:
+            summary["cold_latency_advisories"] = cold_latency_advisories
         passed = summary["fail"] == 0 and (
             not self.strict_stale or summary["sample_stale"] == 0
         )
@@ -2758,6 +2781,112 @@ class SmokeRunner:
         if self.selected_platforms:
             report["platforms_filter"] = list(self.selected_platforms)
         return report
+
+
+DEFAULT_COLD_LATENCY_SLO_MS: dict[str, int] = {
+    "native_go": 2500,
+    "dual_node_original": 3800,
+    "ytdlp": 5000,
+}
+
+DEFAULT_COLD_LATENCY_PLATFORM_TIERS: dict[str, str] = {
+    "douyin": "dual_node_original",
+    "bilibili": "dual_node_original",
+    "facebook": "ytdlp",
+    "instagram": "ytdlp",
+    "tumblr": "ytdlp",
+    "youtube": "ytdlp",
+    "dailymotion": "ytdlp",
+    "vimeo": "ytdlp",
+    "soundcloud": "ytdlp",
+}
+
+
+def resolve_cold_latency_slo_budget(
+    samples: dict[str, Any],
+    platform: str,
+) -> tuple[str, int]:
+    """Return (tier_name, budget_ms) for a platform's cold-parse latency SLO guardrail."""
+    slo_cfg = samples.get("cold_latency_slo_ms")
+    cfg = slo_cfg if isinstance(slo_cfg, dict) else {}
+    tiers_map = cfg.get("platform_tiers")
+    tier_lookup = tiers_map if isinstance(tiers_map, dict) else DEFAULT_COLD_LATENCY_PLATFORM_TIERS
+    key = (platform or "").strip().lower()
+    tier = str(tier_lookup.get(key) or "native_go")
+    if tier not in DEFAULT_COLD_LATENCY_SLO_MS:
+        tier = "native_go"
+    raw_budget = cfg.get(tier, DEFAULT_COLD_LATENCY_SLO_MS[tier])
+    try:
+        budget_ms = int(raw_budget)
+    except (TypeError, ValueError):
+        budget_ms = DEFAULT_COLD_LATENCY_SLO_MS[tier]
+    if budget_ms <= 0:
+        budget_ms = DEFAULT_COLD_LATENCY_SLO_MS[tier]
+    return tier, budget_ms
+
+
+def evaluate_cold_latency_advisory(
+    samples: dict[str, Any],
+    check_id: str,
+    elapsed_ms: int,
+    note: str,
+) -> dict[str, Any] | None:
+    """Evaluate advisory cold-parse latency SLO for non-reused platform:* / tier_b:* checks."""
+    if not check_id or "(reused)" in (note or ""):
+        return None
+    if check_id.startswith("platform:"):
+        platform = check_id.split(":", 1)[1]
+    elif check_id.startswith("tier_b:"):
+        platform = check_id.split(":", 1)[1]
+    else:
+        return None
+    tier, budget_ms = resolve_cold_latency_slo_budget(samples, platform)
+    if elapsed_ms <= budget_ms:
+        return None
+    return {
+        "id": sanitize_text(check_id),
+        "platform": sanitize_text(platform),
+        "tier": tier,
+        "elapsed_ms": max(0, int(elapsed_ms)),
+        "budget_ms": budget_ms,
+    }
+
+
+def _extract_max_video_resolution(payload: dict[str, Any]) -> tuple[int, int]:
+    """Return the highest (width, height) video variant found in a Unified-v1 payload."""
+    best_w, best_h = 0, 0
+    best_area = 0
+    data = payload.get("data") if isinstance(payload, dict) else None
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return 0, 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        variants = item.get("variants")
+        if not isinstance(variants, list):
+            continue
+        for var in variants:
+            if not isinstance(var, dict) or var.get("state") == "deferred":
+                continue
+            meta = var.get("metadata")
+            if not isinstance(meta, dict):
+                continue
+            w = meta.get("width")
+            h = meta.get("height")
+            if isinstance(w, (int, float)) and isinstance(h, (int, float)) and w > 0 and h > 0:
+                wi, hi = int(w), int(h)
+                area = wi * hi
+                if area > best_area:
+                    best_area = area
+                    best_w, best_h = wi, hi
+    return best_w, best_h
+
+
+def _is_high_res_2k4k(width: int, height: int) -> bool:
+    if width <= 0 or height <= 0:
+        return False
+    return min(width, height) >= 1440 or max(width, height) >= 2560
 
 
 def render_json_report(report: dict[str, Any]) -> str:
@@ -2806,6 +2935,18 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             )
             + " |"
         )
+    advisories = summary.get("cold_latency_advisories")
+    if isinstance(advisories, list) and advisories:
+        adv_parts = [
+            f"`{_escape_md_cell(str(a['platform']))}` {a['elapsed_ms']}ms>{a['tier']}:{a['budget_ms']}ms"
+            for a in advisories
+            if isinstance(a, dict)
+        ]
+        if adv_parts:
+            lines.append("")
+            lines.append(
+                f"- 冷解析耗时参考超阈（不阻断功能 PASS，用于研发自查防退化）: {', '.join(adv_parts)}"
+            )
     rendered = "\n".join(lines) + "\n"
     verify_redacted_output(rendered)
     return rendered

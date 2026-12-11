@@ -27,6 +27,22 @@
     "warn_latency_ms": 2000,
     "fail_latency_ms": 15000
   },
+  "cold_latency_slo_ms": {
+    "native_go": 2500,
+    "dual_node_original": 3800,
+    "ytdlp": 5000,
+    "platform_tiers": {
+      "douyin": "dual_node_original",
+      "bilibili": "dual_node_original",
+      "facebook": "ytdlp",
+      "instagram": "ytdlp",
+      "tumblr": "ytdlp",
+      "youtube": "ytdlp",
+      "dailymotion": "ytdlp",
+      "vimeo": "ytdlp",
+      "soundcloud": "ytdlp"
+    }
+  },
   "direct_marker_platforms": {
     "douyin": {
       "sample_key": "douyin",

@@ -150,7 +150,7 @@ func TestPullBrokerPerNodeClaimCapAndTaskCapabilitySymmetry(t *testing.T) {
 	b.mu.Lock()
 	matchedDouyin := 0
 	for _, w := range b.waiting {
-		if w.nodeID == "sh-bili-only" && waiterMatchesTask(w.protocol, w.douyin, w.bilibili, ProtocolV2, "") {
+		if w.nodeID == "sh-bili-only" && waiterMatchesTask(w.protocol, w.douyin, w.bilibili, w.bilibiliBVID, ProtocolV2, "") {
 			matchedDouyin++
 		}
 	}
@@ -967,7 +967,7 @@ func TestPullBrokerAcquireTaskCanceledRaceWakesQueuedPeer(t *testing.T) {
 	b.mu.Lock()
 	b.lastClaimAt = b.currentTime()
 	// Pre-occupy the single pending slot with a dummy task that we will hand to entry1.
-	t1 := b.newPullTaskLocked(t.Context(), ProtocolV2, "", "", "7673404708262453601", "", 0, "sh-1")
+	t1 := b.newPullTaskLocked(t.Context(), ProtocolV2, "", "", "7673404708262453601", "", 0, 0, "sh-1")
 	b.mu.Unlock()
 
 	// Enqueue a second waiting entry (entry2) while b.waiting is empty so acquireTask enqueues entry1.
@@ -986,7 +986,7 @@ func TestPullBrokerAcquireTaskCanceledRaceWakesQueuedPeer(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	acqDone := make(chan error, 1)
 	go func() {
-		_, _, aErr := b.acquireTask(canceledCtx, ProtocolV2, "", "", "7673404708262453601", "", 0)
+		_, _, aErr := b.acquireTask(canceledCtx, ProtocolV2, "", "", "7673404708262453601", "", 0, 0)
 		acqDone <- aErr
 	}()
 

@@ -303,9 +303,11 @@ func TestPullBrokerWorkerTimeoutReason(t *testing.T) {
 	if snap.Total.StageLatencyMS.RemoteWait.Count != 1 || snap.Total.StageLatencyMS.RemoteWait.MaxMS < 100 {
 		t.Fatalf("expected remote_wait >= 100ms, got %+v", snap.Total.StageLatencyMS.RemoteWait)
 	}
-	// Verify hardened Shanghai DNS TTL & bounded two-phase validation constants while
-	// preserving upstream wire timeouts (BilibiliTimeout=3s, WorkTimeout=9s) unchanged.
-	if defaultValidatorDNSCacheTTL != 30*time.Second ||
+	// Verify Shanghai official-CDN positive DNS cache (10m fresh + 20m SWR = 30m hard cap)
+	// & bounded two-phase validation constants while preserving upstream wire timeouts
+	// (BilibiliTimeout=3s, WorkTimeout=9s) and strict 30s server-side dialer DNS cache unchanged.
+	if defaultValidatorDNSCacheTTL != 10*time.Minute ||
+		defaultValidatorDNSStaleTTL != 20*time.Minute ||
 		maxValidatorDNSCacheEntries != 512 ||
 		defaultValidatorHostLookupLimit != 1500*time.Millisecond ||
 		bilibiliValidatorHostLookupLimit != 1000*time.Millisecond ||
@@ -453,11 +455,13 @@ func TestValidatorDNSSingleflightAndCancellationIsolation(t *testing.T) {
 		t.Fatalf("expected 0 lookups within 30s TTL for 300 hosts, got %d", got)
 	}
 
-	// Advance past 30s TTL: entries must expire and re-query.
-	c.WithClock(func() time.Time { return baseTime.Add(defaultValidatorDNSCacheTTL + time.Second) })
+	// Advance past hard TTL (fresh 10m + SWR 20m = 30m): entries must hard-expire and re-query synchronously.
+	c.WithClock(func() time.Time {
+		return baseTime.Add(defaultValidatorDNSCacheTTL + defaultValidatorDNSStaleTTL + time.Second)
+	})
 	resExpired, metaExpired, err := c.checkPublicHostsWithTelemetry(context.Background(), hosts300[:2])
 	if err != nil || len(resExpired) != 2 || metaExpired.cacheHits != 0 || metaExpired.cacheMisses != 2 {
-		t.Fatalf("post-30s TTL expiry failed: err=%v len=%d meta=%+v", err, len(resExpired), metaExpired)
+		t.Fatalf("post-hard-TTL expiry failed: err=%v len=%d meta=%+v", err, len(resExpired), metaExpired)
 	}
 
 	// 4. All waiters canceling must abort the underlying singleflight lookup promptly.

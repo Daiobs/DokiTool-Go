@@ -1,5 +1,6 @@
 // Package toutiao migrates the frozen PHP page parser and its anonymous
-// session flow. Requests are injected and no cookies survive a Parse call.
+// session flow. Requests are injected; only the server-generated anonymous
+// ttwid token is cached briefly in memory with singleflight refresh.
 package toutiao
 
 import (
@@ -14,6 +15,7 @@ import (
 type Parser struct {
 	executor fetch.Executor
 	clock    func() time.Time
+	ttwid    *ttwidCache
 }
 
 func New(executor fetch.Executor) *Parser {
@@ -23,7 +25,11 @@ func New(executor fetch.Executor) *Parser {
 // NewWithClock exposes only the shared request budget clock for deterministic
 // contract checks. The actual cancellation deadline always uses real time.
 func NewWithClock(executor fetch.Executor, clock func() time.Time) *Parser {
-	return &Parser{executor: executor, clock: clock}
+	return &Parser{
+		executor: executor,
+		clock:    clock,
+		ttwid:    newTTWIDCache(defaultTTWIDCacheTTL, time.Now),
+	}
 }
 
 func (p *Parser) Parse(ctx context.Context, input string, now int64) (unified.Object, error) {
@@ -76,18 +82,55 @@ func (p *Parser) parseLegacy(parent context.Context, input string) (unified.Obje
 		return failure(400, "无法识别视频 ID，请复制今日头条视频页面链接"), nil
 	}
 
-	// The PHP implementation stores only the ttwid value in this parse. Other
-	// registration cookies, prior share cookies and other requests are isolated.
-	registration := session.request(ctx, registrationURL, "", true)
+	// Reuse the process-local in-memory anonymous ttwid cookie when warm to avoid
+	// a serial POST registration RTT on every parse; fall back and refresh once if
+	// a cached ttwid is rejected or returns an incomplete 200 interstitial page.
+	registerTTWID := func(rCtx context.Context) (string, response) {
+		r := session.request(rCtx, registrationURL, "", true)
+		if !r.ok || r.status != 200 || r.ttwid == "" || r.ttwid == "0" {
+			return "", r
+		}
+		return r.ttwid, r
+	}
+	ttwidVal, ttwidGen, fromCache := p.ttwid.get()
+	if !fromCache {
+		var reg response
+		var regOK bool
+		ttwidVal, ttwidGen, reg, regOK = p.ttwid.refresh(ctx, 0, registerTTWID)
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
+		if !regOK || ttwidVal == "" || ttwidVal == "0" {
+			return requestFailure(reg, "今日头条匿名会话初始化失败，请稍后重试"), nil
+		}
+	}
+	pageURL := "https://www.toutiao.com/video/" + id + "/"
+	page := session.request(ctx, pageURL, ttwidVal, false)
 	if err := parent.Err(); err != nil {
 		return nil, err
 	}
-	if !registration.ok || registration.status != 200 || registration.ttwid == "" || registration.ttwid == "0" {
-		return requestFailure(registration, "今日头条匿名会话初始化失败，请稍后重试"), nil
-	}
-	page := session.request(ctx, "https://www.toutiao.com/video/"+id+"/", registration.ttwid, false)
-	if err := parent.Err(); err != nil {
-		return nil, err
+	var parsed200 unified.Object
+	if fromCache && page.ok {
+		stale := page.status == 403 || page.status == 429
+		if !stale && page.status == 200 {
+			parsed200 = responseFromPage(page.body, id)
+			if !unified.Equal(parsed200["code"], 200) {
+				stale = true
+			}
+		}
+		if stale {
+			freshVal, _, _, freshOK := p.ttwid.refresh(ctx, ttwidGen, registerTTWID)
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
+			if freshOK && freshVal != "" && freshVal != "0" {
+				page = session.request(ctx, pageURL, freshVal, false)
+				if err := parent.Err(); err != nil {
+					return nil, err
+				}
+				parsed200 = nil
+			}
+		}
 	}
 	if !page.ok {
 		return requestFailure(page, "今日头条页面请求失败，请稍后重试"), nil
@@ -98,6 +141,9 @@ func (p *Parser) parseLegacy(parent context.Context, input string) (unified.Obje
 	case 404:
 		return failure(404, "今日头条视频页面不存在或不可访问"), nil
 	case 200:
+		if parsed200 != nil {
+			return parsed200, nil
+		}
 		return responseFromPage(page.body, id), nil
 	default:
 		return failure(502, "今日头条页面暂时不可用，请稍后重试"), nil

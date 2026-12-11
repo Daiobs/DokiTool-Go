@@ -57,7 +57,9 @@ func (s *guestSession) resolveLegacy(ctx context.Context, target *Target) (unifi
 	if !weiboMid.MatchString(id) {
 		return result, nil
 	}
-	supplemental := s.jsonRequest(ctx, "https://weibo.com/ajax/statuses/show?id="+unified.RFC3986Query(id), nil, "https://weibo.com/")
+	suppCtx, suppCancel := context.WithTimeout(ctx, s.effectiveSupplementalTimeout())
+	defer suppCancel()
+	supplemental := s.jsonRequest(suppCtx, "https://weibo.com/ajax/statuses/show?id="+unified.RFC3986Query(id), nil, "https://weibo.com/")
 	status := unified.Map(supplemental["json"])
 	page := unified.Map(status["page_info"])
 	if media, present := page["media_info"]; present && media != nil {

@@ -30,14 +30,15 @@ const (
 	clientTimeout      = probe.Timeout + 2*time.Second
 	maxV1ResponseBytes = 32 << 10
 	maxResponseBytes   = 128 << 10
-	// defaultValidatorDNSCacheTTL aligns Tokyo responseValidator's positive
-	// public-IP DNS cache with real CDN A/CNAME TTLs (30-60s) and DokiTool's
-	// fetch.Client / ytengine gateDNSCache (30s). Only validated all-public IPs
-	// are cached; non-public results and active errors are never cached and evict
-	// prior entries. Note: direct-access CDN URLs are fetched by the user's client,
-	// so this check is a validation-time anti-poisoning gate rather than a
-	// client-side IP pin (see layered URL/host/CID/object-path checks).
-	defaultValidatorDNSCacheTTL           = 30 * time.Second
+	// defaultValidatorDNSCacheTTL caches validated all-public IPs for strictly
+	// allowlisted client-direct official CDN hosts (*.douyinvod.com, *.zjcdn.com,
+	// upos-*.bilivideo.com) delivered over authenticated Shanghai Bearer receipts.
+	// Unlike server-side outbound dialers (fetch.Client / ytengine, which keep
+	// netguard.DefaultDNSCacheTTL = 30s), Tokyo never dials these URLs; a 10m
+	// fresh TTL + 20m stale-while-revalidate window eliminates 800-1500ms overseas
+	// DNS cold-miss stalls while preserving non-public IP fail-closed eviction.
+	defaultValidatorDNSCacheTTL           = 10 * time.Minute
+	defaultValidatorDNSStaleTTL           = 20 * time.Minute
 	maxValidatorDNSCacheEntries           = 512
 	defaultValidatorHostLookupLimit       = 1500 * time.Millisecond
 	bilibiliValidatorHostLookupLimit      = 1000 * time.Millisecond
@@ -98,6 +99,14 @@ func newPublicHostDNSCache(ttl time.Duration, maxEntries int) *publicHostDNSCach
 	}
 }
 
+func newPublicHostDNSCacheWithSWR(ttl, staleTTL time.Duration, maxEntries int) *publicHostDNSCache {
+	c := newPublicHostDNSCache(ttl, maxEntries)
+	if c.cache != nil && ttl > 0 && staleTTL > 0 {
+		c.cache.SetStaleWhileRevalidate(staleTTL)
+	}
+	return c
+}
+
 func normalizeDNSHost(raw string) string {
 	return netguard.NormalizeHost(raw)
 }
@@ -107,6 +116,27 @@ func (c *publicHostDNSCache) get(host string, now time.Time) ([]netip.Addr, bool
 		return nil, false
 	}
 	return c.cache.Get(host, now)
+}
+
+func (c *publicHostDNSCache) getWithStale(host string, now time.Time) ([]netip.Addr, bool, bool) {
+	if c == nil || c.cache == nil {
+		return nil, false, false
+	}
+	return c.cache.GetWithStale(host, now)
+}
+
+func (c *publicHostDNSCache) refreshAsync(host string, lookup netguard.LookupFunc, budget time.Duration) bool {
+	if c == nil || c.cache == nil {
+		return false
+	}
+	return c.cache.RefreshAsync(host, lookup, budget)
+}
+
+func (c *publicHostDNSCache) setStaleTTL(stale time.Duration) {
+	if c == nil || c.cache == nil {
+		return
+	}
+	c.cache.SetStaleWhileRevalidate(stale)
 }
 
 func (c *publicHostDNSCache) put(host string, ips []netip.Addr, now time.Time) {
@@ -187,7 +217,7 @@ func newResponseValidator() responseValidator {
 	return responseValidator{
 		lookup:      net.DefaultResolver.LookupNetIP,
 		now:         time.Now,
-		dnsCache:    newPublicHostDNSCache(defaultValidatorDNSCacheTTL, maxValidatorDNSCacheEntries),
+		dnsCache:    newPublicHostDNSCacheWithSWR(defaultValidatorDNSCacheTTL, defaultValidatorDNSStaleTTL, maxValidatorDNSCacheEntries),
 		dnsInflight: &dnsSingleflight{},
 	}
 }
@@ -360,6 +390,7 @@ func (c *responseValidator) setDNSCacheTTL(ttl time.Duration) {
 			c.dnsCache = newPublicHostDNSCache(ttl, maxValidatorDNSCacheEntries)
 			c.dnsCache.setClock(c.now)
 		} else {
+			c.dnsCache.setStaleTTL(0)
 			c.dnsCache.setTTL(ttl)
 		}
 		sf.mu.Unlock()
@@ -370,6 +401,7 @@ func (c *responseValidator) setDNSCacheTTL(ttl time.Duration) {
 		c.dnsCache.setClock(c.now)
 		return
 	}
+	c.dnsCache.setStaleTTL(0)
 	c.dnsCache.setTTL(ttl)
 }
 
@@ -962,7 +994,11 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 	if d.Decode(&result) != nil || d.Decode(&struct{}{}) != io.EOF {
 		return nil, fallbackReasonValidationFailed, dnsCheckTelemetry{}, errUnavailable
 	}
-	if result.BVID != bvid || result.CID != cid || !bilibili.ValidBVID(result.BVID) || !bilibili.ValidCID(result.CID) ||
+	expectedCID := cid
+	if expectedCID == 0 {
+		expectedCID = result.CID
+	}
+	if result.BVID != bvid || result.CID != expectedCID || !bilibili.ValidBVID(result.BVID) || !bilibili.ValidCID(expectedCID) ||
 		len(result.DURLPieces) > bilibili.MaxShanghaiDURLPieces ||
 		len(result.DashVideo) > bilibili.MaxShanghaiDashTracks ||
 		len(result.DashAudio) > bilibili.MaxShanghaiDashTracks ||
@@ -984,7 +1020,7 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 			if seen[raw] {
 				continue
 			}
-			exp, ok := bilibili.ValidateShanghaiMediaURLForCID(raw, cid, true)
+			exp, ok := bilibili.ValidateShanghaiMediaURLForCID(raw, expectedCID, true)
 			if !ok || exp <= now {
 				continue
 			}
@@ -1115,7 +1151,7 @@ func (c *responseValidator) validateBilibiliResponseWithTelemetry(ctx context.Co
 
 	out := &bilibili.ShanghaiPlay{
 		BVID: bvid,
-		CID:  cid,
+		CID:  expectedCID,
 	}
 	if durlSyntacticallyOK {
 		pieces := make([]bilibili.ShanghaiDURLPiece, 0, len(prepDURL))
@@ -1288,13 +1324,24 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 		custom := hostLimits[host]
 		return custom > 0 && custom < defaultHostLimit
 	}
+	lookupFn := c.getLookup()
 	for _, host := range unique {
 		if c.dnsCache != nil {
-			if cachedIPs, ok := c.dnsCache.get(host, now); ok {
+			if cachedIPs, ok, stale := c.dnsCache.getWithStale(host, now); ok {
 				if allPublicIPs(cachedIPs) {
 					result[host] = true
 					meta.cacheHits++
 					totalSucceeded++
+					if stale {
+						budget := defaultHostLimit
+						if hostLimits != nil && hostLimits[host] > 0 {
+							budget = hostLimits[host]
+						}
+						if budget <= 0 {
+							budget = c.perHostLookupLimit()
+						}
+						c.dnsCache.refreshAsync(host, lookupFn, budget)
+					}
 					continue
 				}
 				c.dnsCache.evict(host)
@@ -1367,7 +1414,6 @@ func (c *responseValidator) checkPublicHostsWithPlanAndTelemetry(
 	misses = append(misses, primaryMisses...)
 	misses = append(misses, backupMisses...)
 
-	lookupFn := c.getLookup()
 	grace := c.backupPostPrimaryGraceLimit()
 
 	lookupStart := time.Now()

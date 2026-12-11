@@ -991,8 +991,8 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 			t.Fatalf("2nd validate within TTL made %d lookups, want 0", calls.Load())
 		}
 
-		// Advance clock past TTL (30s) and poison 1 host with a private IP -> re-resolves all 6, drops poisoned host, never caches it.
-		nowVal.Store(baseTime.Add(defaultValidatorDNSCacheTTL + time.Second).UnixNano())
+		// Advance clock past hard TTL (10m fresh + 20m SWR) and poison 1 host with a private IP -> re-resolves all 6, drops poisoned host, never caches it.
+		nowVal.Store(baseTime.Add(defaultValidatorDNSCacheTTL + defaultValidatorDNSStaleTTL + time.Second).UnixNano())
 		poisonHost.Store(true)
 		calls.Store(0)
 		got, err := c.validateBilibiliResponse(t.Context(), biliTestBVID, biliTestCID, payload)
@@ -1087,6 +1087,173 @@ func TestBilibiliValidatorConcurrentDNSCacheExpiryEvictionAndSlowHostIsolation(t
 		}
 		if time.Since(start) >= 500*time.Millisecond {
 			t.Fatalf("parent cancellation took %v, want < 500ms", time.Since(start))
+		}
+	})
+}
+
+func TestBilibiliByBVIDEndToEndAndRollingCompatibility(t *testing.T) {
+	baseTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	expUnix := baseTime.Add(2 * time.Hour).Unix()
+	const bvid = "BV1uv411q7Mv"
+	const p2CID int64 = 2002
+
+	// 1. Upgraded PullWorker advertises bilibili_bvid -> broker SupportsBilibiliByBVID() == true,
+	//    dispatches TaskBilibiliBVID(bvid, part=2), worker resolves /view + /playurl domestically,
+	//    and broker validates strict CID-bound UPOS URLs.
+	t.Run("upgraded_worker_resolves_by_bvid_and_part", func(t *testing.T) {
+		broker, err := NewPullBroker(wireToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broker.WithBilibili(true)
+		broker.WithClock(func() time.Time { return baseTime })
+		broker.WithLookupNetIP(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		})
+		if broker.SupportsBilibiliByBVID() {
+			t.Fatal("broker without workers should not advertise SupportsBilibiliByBVID")
+		}
+
+		srv := httptest.NewTLSServer(broker)
+		defer srv.Close()
+		const origin = "https://japan.example.org"
+
+		var viewCalls, playCalls atomic.Int32
+		biliExec := resolveExecutor(func(_ context.Context, req fetch.Request) (fetch.Response, error) {
+			if strings.Contains(req.URL, "/x/web-interface/view") {
+				viewCalls.Add(1)
+				return fetch.Response{
+					StatusCode: http.StatusOK,
+					Body:       []byte(`{"code":0,"data":{"bvid":"BV1uv411q7Mv","pages":[{"page":1,"cid":1001},{"page":2,"cid":2002}]}}`),
+				}, nil
+			}
+			playCalls.Add(1)
+			if !strings.Contains(req.URL, "cid=2002") {
+				return fetch.Response{StatusCode: http.StatusBadRequest}, nil
+			}
+			body := fmt.Sprintf(`{"code":0,"data":{"quality":80,"durl":[{"url":"https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/2002/2002-1-80.mp4?deadline=%d"}]}}`, expUnix)
+			return fetch.Response{StatusCode: http.StatusOK, Body: []byte(body)}, nil
+		})
+		noopProbe := resolverFunc(func(context.Context, string) ([]unified.Object, error) { return nil, errors.New("unused") })
+		worker, err := NewPullWorkerWithDetail(origin, wireToken, controlTransportForTLS(srv, origin), biliExec, noopProbe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(worker.supportedTasksHeader(), TaskBilibiliBVID) {
+			t.Fatalf("expected upgraded worker header to advertise %s, got %q", TaskBilibiliBVID, worker.supportedTasksHeader())
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			_, _ = worker.runOnce(ctx)
+		}()
+		waitForPullCount(t, broker, 1)
+
+		if !broker.SupportsBilibiliByBVID() {
+			t.Fatal("expected broker.SupportsBilibiliByBVID() == true with upgraded worker")
+		}
+		play, finish, err := broker.ResolveBilibiliByBVIDPending(context.Background(), bvid, 2)
+		cancel()
+		<-workerDone
+		if err != nil || play == nil {
+			t.Fatalf("ResolveBilibiliByBVIDPending failed: err=%v play=%+v", err, play)
+		}
+		finish(true)
+		if play.BVID != bvid || play.CID != p2CID || len(play.DURLPieces) != 1 || len(play.DURLPieces[0].URLs) != 1 {
+			t.Fatalf("unexpected ShanghaiPlay: %+v", play)
+		}
+		if viewCalls.Load() != 1 || playCalls.Load() != 1 {
+			t.Fatalf("expected 1 domestic view + 1 domestic play call, got view=%d play=%d", viewCalls.Load(), playCalls.Load())
+		}
+	})
+
+	// 2. Rolling compatibility: legacy worker advertising only "douyin,bilibili"
+	//    never receives TaskBilibiliBVID and broker.SupportsBilibiliByBVID() stays false.
+	t.Run("legacy_worker_stays_compatible_without_part_field", func(t *testing.T) {
+		broker, err := NewPullBroker(wireToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broker.WithBilibili(true)
+		broker.WithClock(func() time.Time { return baseTime })
+		broker.WithLookupNetIP(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		})
+		srv := httptest.NewServer(broker)
+		defer srv.Close()
+
+		legacySawPartField := make(chan bool, 1)
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+ClaimPath, nil)
+			req.Header.Set("Authorization", "Bearer "+wireToken)
+			req.Header.Set(ProtocolHeader, "2")
+			req.Header.Set(TasksHeader, TaskDouyin+","+TaskBilibili)
+			resp, err := srv.Client().Do(req)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				legacySawPartField <- true
+				return
+			}
+			rawJob, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			legacySawPartField <- bytes.Contains(rawJob, []byte(`"part"`))
+			var job PullJob
+			_ = json.Unmarshal(rawJob, &job)
+			playJSON, _ := json.Marshal(bilibili.ShanghaiPlay{
+				BVID:        bvid,
+				CID:         p2CID,
+				DURLQuality: 80,
+				DURLPieces: []bilibili.ShanghaiDURLPiece{{
+					URLs: []string{fmt.Sprintf("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/%d/%d-1-80.mp4?deadline=%d", p2CID, p2CID, expUnix)},
+				}},
+			})
+			resBody, _ := json.Marshal(PullResult{PullJob: job, Result: playJSON})
+			resReq, _ := http.NewRequest(http.MethodPost, srv.URL+ResultPath, bytes.NewReader(resBody))
+			resReq.Header.Set("Authorization", "Bearer "+wireToken)
+			if rResp, err := srv.Client().Do(resReq); err == nil {
+				rResp.Body.Close()
+			}
+		}()
+		waitForPullCount(t, broker, 1)
+
+		if broker.SupportsBilibiliByBVID() {
+			t.Fatal("legacy worker without bilibili_bvid must not enable SupportsBilibiliByBVID")
+		}
+		play, finish, err := broker.ResolveBilibiliPending(context.Background(), bvid, p2CID)
+		<-workerDone
+		if err != nil || play == nil || play.CID != p2CID {
+			t.Fatalf("legacy ResolveBilibiliPending failed: err=%v play=%+v", err, play)
+		}
+		finish(true)
+		if <-legacySawPartField {
+			t.Fatal("legacy TaskBilibili job JSON leaked \"part\" field")
+		}
+	})
+
+	// 3. CID mismatch inside UPOS URL path is rejected fail-closed even when expected cid==0.
+	t.Run("bvid_mode_still_binds_url_path_to_claimed_cid", func(t *testing.T) {
+		c, err := NewClient(testEndpoint, wireToken, fetch.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WithClock(func() time.Time { return baseTime })
+		c.WithLookupNetIP(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+		})
+		badPayload, _ := json.Marshal(bilibili.ShanghaiPlay{
+			BVID:        bvid,
+			CID:         p2CID,
+			DURLQuality: 80,
+			DURLPieces: []bilibili.ShanghaiDURLPiece{{
+				URLs: []string{fmt.Sprintf("https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/9999/9999-1-80.mp4?deadline=%d", expUnix)},
+			}},
+		})
+		if got, _, _, err := c.validateBilibiliResponseWithTelemetry(context.Background(), bvid, 0, badPayload); err == nil || got != nil {
+			t.Fatalf("expected fail-closed rejection for mismatched CID path in bvid mode, got play=%+v err=%v", got, err)
 		}
 	})
 }

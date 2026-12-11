@@ -762,10 +762,11 @@ func TestBackupMirrorShortDNSTimeoutAndPrimaryIsolation(t *testing.T) {
 	baseTime := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	expUnix := baseTime.Add(2 * time.Hour).Unix()
 
-	// 1. Default constants preserve strict 30s DNS TTL and tighten secondary backup mirror
-	//    timeout strictly below both Douyin (1500ms) and Bilibili (1000ms) primary limits.
-	if defaultValidatorDNSCacheTTL != 30*time.Second {
-		t.Fatalf("defaultValidatorDNSCacheTTL = %v, want 30s", defaultValidatorDNSCacheTTL)
+	// 1. Default constants use 10m positive DNS cache + 20m SWR for allowlisted client-direct
+	//    CDN hosts while keeping server-side netguard.DefaultDNSCacheTTL strictly at 30s and
+	//    tightening secondary backup mirror timeout strictly below both Douyin and Bilibili limits.
+	if defaultValidatorDNSCacheTTL != 10*time.Minute || defaultValidatorDNSStaleTTL != 20*time.Minute {
+		t.Fatalf("validator DNS TTL = (%v fresh, %v stale), want (10m, 20m)", defaultValidatorDNSCacheTTL, defaultValidatorDNSStaleTTL)
 	}
 	if defaultValidatorBackupHostLookupLimit >= bilibiliValidatorHostLookupLimit ||
 		defaultValidatorBackupHostLookupLimit >= defaultValidatorHostLookupLimit {
@@ -1399,4 +1400,122 @@ func TestR501RedundancyAwareBackupMirrorIntegrityAndCrossGroupIsolation(t *testi
 			t.Fatalf("expected piece 2 to recover via %s, got %+v", b2, play.DURLPieces[1].URLs)
 		}
 	})
+}
+
+// TestValidatorDNSCacheSWRAndFailClosedEviction proves Wave 1A:
+//  1. Within 10m fresh window, receipt validation returns in 0 DNS lookups.
+//  2. Within 10m..30m stale window, receipt validation returns immediately without
+//     blocking on slow overseas DNS while refreshing asynchronously in background.
+//  3. If the background refresh returns a private IP, the cache evicts fail-closed
+//     so the next receipt rejects the poisoned host synchronously.
+//  4. Past 30m hard expiry, validation requires synchronous DNS lookup.
+func TestValidatorDNSCacheSWRAndFailClosedEviction(t *testing.T) {
+	var nowMu sync.Mutex
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	c, err := NewClient(testEndpoint, wireToken, fetch.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.WithClock(clock)
+
+	var lookups atomic.Int32
+	var returnPrivate atomic.Bool
+	var slowDelay atomic.Int64 // nanoseconds
+	refreshDone := make(chan struct{}, 8)
+	c.WithLookupNetIP(func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		lookups.Add(1)
+		if d := time.Duration(slowDelay.Load()); d > 0 {
+			select {
+			case <-time.After(d):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		defer func() {
+			select {
+			case refreshDone <- struct{}{}:
+			default:
+			}
+		}()
+		if returnPrivate.Load() {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	})
+
+	host := "v3-cold-swr.douyinvod.com"
+
+	// 1. Cold lookup populates cache.
+	if res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{host}); err != nil || !res[host] {
+		t.Fatalf("cold check failed: res=%v err=%v", res, err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups after cold = %d, want 1", lookups.Load())
+	}
+	<-refreshDone
+
+	// 2. Fresh hit at +9m: zero DNS calls.
+	advance(9 * time.Minute)
+	if res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{host}); err != nil || !res[host] {
+		t.Fatalf("fresh check failed: res=%v err=%v", res, err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups after +9m fresh = %d, want 1", lookups.Load())
+	}
+
+	// 3. Stale hit at +15m with slow 220ms DNS returning private IP:
+	//    Current request returns immediately (< 120ms), background SWR evicts poisoned host.
+	advance(6 * time.Minute) // total +15m
+	slowDelay.Store(int64(220 * time.Millisecond))
+	returnPrivate.Store(true)
+	start := time.Now()
+	if res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{host}); err != nil || !res[host] {
+		t.Fatalf("stale SWR check failed: res=%v err=%v", res, err)
+	}
+	if elapsed := time.Since(start); elapsed > 120*time.Millisecond {
+		t.Fatalf("stale SWR check blocked on overseas DNS: elapsed=%v, want < 120ms", elapsed)
+	}
+	// Wait for background SWR refresh to finish and evict.
+	select {
+	case <-refreshDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async SWR refresh")
+	}
+	for c.dnsCache.inflightDone(host) != nil {
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// 4. Subsequent receipt MUST fail closed: dnsOK[host]==false and nonPublicRejects==1.
+	slowDelay.Store(0)
+	res, meta, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{host})
+	if err != nil || res[host] || meta.nonPublicRejects != 1 {
+		t.Fatalf("expected fail-closed non-public rejection after SWR eviction: res=%v meta=%+v err=%v", res, meta, err)
+	}
+	<-refreshDone
+
+	// 5. Re-populate with public IP, then advance +31m past hard cap -> synchronous lookup required.
+	returnPrivate.Store(false)
+	if res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{host}); err != nil || !res[host] {
+		t.Fatalf("re-populate failed: res=%v err=%v", res, err)
+	}
+	<-refreshDone
+	beforeHardExp := lookups.Load()
+	advance(31 * time.Minute)
+	if res, _, err := c.checkPublicHostsWithTelemetry(context.Background(), []string{host}); err != nil || !res[host] {
+		t.Fatalf("post-hard-expiry check failed: res=%v err=%v", res, err)
+	}
+	if lookups.Load() != beforeHardExp+1 {
+		t.Fatalf("expected synchronous lookup past 30m hard cap: before=%d after=%d", beforeHardExp, lookups.Load())
+	}
 }

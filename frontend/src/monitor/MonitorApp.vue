@@ -40,6 +40,7 @@ import {
   computeNextPlatformSort,
   describeMonitorErrorCode,
   evaluateMonitorHealthAndAlerts,
+  evaluatePlatformColdLatencySlo,
   formatExclusionBreakdownTooltip,
   formatRateValue,
   getPlatformSortIndicator,
@@ -2124,8 +2125,8 @@ onUnmounted(() => {
                     class="is-right"
                     :title="
                       healthRange !== 'since_start' && healthTrafficView === 'organic'
-                        ? '自然流量视图下，冷解析 P95 仍基于所选窗口内该平台全量冷解析成功请求（含探针）'
-                        : undefined
+                        ? '自然流量视图下，冷解析耗时仍基于所选窗口内该平台全量冷解析成功请求（分梯队参考基线：原生 Go P50≤1200/P95≤2500ms · 双节点 P50≤2200/P95≤3800ms · yt-dlp P50≤3000/P95≤5000ms）'
+                        : '分梯队冷解析参考基线：原生 Go P50≤1200/P95≤2500ms · 双节点/高画质 P50≤2200/P95≤3800ms · yt-dlp P50≤3000/P95≤5000ms'
                     "
                   >
                     <button
@@ -2302,8 +2303,28 @@ onUnmounted(() => {
                   <td class="is-right mon-mono">
                     <div>{{ row.p95Ms !== null ? `${row.p95Ms} ms` : "—" }}</div>
                   </td>
-                  <td class="is-right mon-mono" data-testid="platform-cold-p95">
-                    <div>{{ row.coldP95Ms !== null ? `${row.coldP95Ms} ms` : "—" }}</div>
+                  <td
+                    class="is-right mon-mono"
+                    data-testid="platform-cold-p95"
+                    :title="evaluatePlatformColdLatencySlo(row).tooltipText"
+                  >
+                    <div class="mon-cold-latency-main">
+                      <span>{{ row.coldP95Ms !== null ? `${row.coldP95Ms} ms` : "—" }}</span>
+                      <span
+                        v-if="evaluatePlatformColdLatencySlo(row).status === 'warn'"
+                        class="mon-cold-slo-badge"
+                        data-testid="platform-cold-slo-warn"
+                      >
+                        {{ evaluatePlatformColdLatencySlo(row).badgeText }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="row.coldP50Ms !== null"
+                      class="mon-cold-latency-sub"
+                      data-testid="platform-cold-p50"
+                    >
+                      P50 {{ row.coldP50Ms }} ms
+                    </div>
                   </td>
                 </tr>
               </tbody>
