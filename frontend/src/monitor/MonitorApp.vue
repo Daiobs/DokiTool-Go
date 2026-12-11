@@ -935,6 +935,19 @@ onUnmounted(() => {
               <span>全量原始 <strong>{{ kpiVm.rawSuccessRateText }}</strong></span>
               <span class="mon-mono">{{ todaySummary.ok }}/{{ todaySummary.total }}</span>
             </div>
+            <div
+              v-if="todaySummary.syntheticProbeTotal > 0"
+              class="mon-kpi__substrip"
+              data-testid="kpi-organic-success-rate"
+              :title="
+                todaySummary.syntheticBreakdownComplete
+                  ? `按 UA 启发式剔除 ${todaySummary.syntheticProbeTotal} 次探针请求后的真实用户估算成功率（不改写上方权威 SLA）`
+                  : `检测到 ${todaySummary.syntheticProbeTotal} 次探针但旧快照缺少探针成功/失败拆分，拒绝伪造估算值`
+              "
+            >
+              <span>真实用户估算（去探针） <strong>{{ kpiVm.organicHeuristicRateText }}</strong></span>
+              <span class="mon-mono">{{ kpiVm.organicSubstripDetailText }}</span>
+            </div>
             <div class="mon-kpi__footer">
               <div class="mon-kpi__meta">
                 <span>有效分母 {{ todaySummary.effectiveTotal }} · 全量 {{ todaySummary.total }}</span>

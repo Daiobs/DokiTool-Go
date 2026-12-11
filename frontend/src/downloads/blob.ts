@@ -14,28 +14,179 @@ export const MOBILE_BLOB_MAX_BYTES = 150 * 1024 * 1024;
 export const MOBILE_BLOB_TOTAL_BUDGET_BYTES = 180 * 1024 * 1024;
 export const BLOB_URL_REVOKE_DELAY_MS = 45_000;
 
+export class MobileBlobSizeLimitError extends RangeError {
+  constructor(message: string) {
+    super(message);
+    this.name = "MobileBlobSizeLimitError";
+  }
+}
+
+export type MobileBlobShareOutcome =
+  | "shared"
+  | "cancelled"
+  | "unsupported"
+  | "expired"
+  | "failed";
+
 interface RetainedBlobRecord {
+  id: string;
   url: string;
   bytes: number;
   expiresAt: number;
   timer: ReturnType<typeof setTimeout>;
+  blob?: Blob;
+  filename: string;
+  mime: string;
 }
 
 const retainedBlobs = new Set<RetainedBlobRecord>();
+const retainedBlobsById = new Map<string, RetainedBlobRecord>();
+const retainedBlobListeners = new Set<(id: string, active: boolean) => void>();
 let retainedBlobBytes = 0;
 let pagehideBound = false;
 let queue: Promise<void> = Promise.resolve();
 
+function notifyRetainedBlobChange(id: string, active: boolean): void {
+  for (const listener of [...retainedBlobListeners]) {
+    try {
+      listener(id, active);
+    } catch {
+      /* Listener failure must never interrupt blob cleanup. */
+    }
+  }
+}
+
+export function subscribeRetainedBlobChanges(
+  listener: (id: string, active: boolean) => void,
+): () => void {
+  retainedBlobListeners.add(listener);
+  return () => {
+    retainedBlobListeners.delete(listener);
+  };
+}
+
 function revokeRetainedBlob(record: RetainedBlobRecord): void {
   if (!retainedBlobs.delete(record)) return;
+  if (retainedBlobsById.get(record.id) === record) {
+    retainedBlobsById.delete(record.id);
+  }
   clearTimeout(record.timer);
   retainedBlobBytes = Math.max(0, retainedBlobBytes - record.bytes);
+  const hadMobileBlob = Boolean(record.blob);
+  record.blob = undefined;
   try { URL.revokeObjectURL(record.url); } catch { /* ignore */ }
+  if (hadMobileBlob) {
+    notifyRetainedBlobChange(record.id, false);
+  }
 }
 
 export function revokeAllRetainedBlobs(): void {
   for (const record of [...retainedBlobs]) {
     revokeRetainedBlob(record);
+  }
+}
+
+export function releaseRetainedBlobById(id: string): void {
+  const existing = retainedBlobsById.get(id);
+  if (existing) {
+    revokeRetainedBlob(existing);
+  }
+}
+
+export function hasRetainedMobileBlob(id: string): boolean {
+  const record = retainedBlobsById.get(id);
+  return Boolean(record && record.blob);
+}
+
+export function canShareRetainedMobileBlob(id: string): boolean {
+  const record = retainedBlobsById.get(id);
+  if (!record?.blob) return false;
+  if (
+    typeof navigator === "undefined" ||
+    typeof navigator.share !== "function" ||
+    typeof File !== "function"
+  ) {
+    return false;
+  }
+  if (typeof navigator.canShare !== "function") {
+    return true;
+  }
+  try {
+    const file = new File([record.blob], record.filename, {
+      type: record.mime || "application/octet-stream",
+    });
+    return Boolean(navigator.canShare({ files: [file] }));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * MUST be called synchronously inside a user click gesture (zero `await` before
+ * `navigator.share(...)`) so mobile browsers preserve transient user activation
+ * and never reject with `NotAllowedError`.
+ */
+export function triggerRetainedMobileBlobShare(
+  id: string,
+): Promise<MobileBlobShareOutcome> {
+  const record = retainedBlobsById.get(id);
+  if (!record?.blob) return Promise.resolve("expired");
+  if (
+    typeof navigator === "undefined" ||
+    typeof navigator.share !== "function" ||
+    typeof File !== "function"
+  ) {
+    return Promise.resolve("unsupported");
+  }
+  let file: File;
+  try {
+    file = new File([record.blob], record.filename, {
+      type: record.mime || "application/octet-stream",
+    });
+  } catch {
+    return Promise.resolve("failed");
+  }
+  if (typeof navigator.canShare === "function") {
+    try {
+      if (!navigator.canShare({ files: [file] })) {
+        return Promise.resolve("unsupported");
+      }
+    } catch {
+      return Promise.resolve("unsupported");
+    }
+  }
+  let sharePromise: Promise<void>;
+  try {
+    sharePromise = navigator.share({
+      files: [file],
+      title: record.filename,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return Promise.resolve("cancelled");
+    }
+    return Promise.resolve("failed");
+  }
+  return Promise.resolve(sharePromise).then(
+    () => "shared" as const,
+    (error: unknown) => {
+      if (error instanceof Error && error.name === "AbortError") {
+        return "cancelled" as const;
+      }
+      return "failed" as const;
+    },
+  );
+}
+
+/** Re-triggers `<a href="blob:..." download>` synchronously inside a user click gesture. */
+export function retriggerRetainedMobileBlobDownload(id: string): boolean {
+  const record = retainedBlobsById.get(id);
+  if (!record) return false;
+  try {
+    openSource(record.url, record.filename, false);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -48,18 +199,40 @@ function ensurePagehideCleanupBound(): void {
   window.addEventListener("pagehide", revokeAllRetainedBlobs);
 }
 
-function trackRetainedBlobUrl(url: string, bytes: number): void {
+function trackRetainedBlobUrl(params: {
+  id: string;
+  url: string;
+  bytes: number;
+  filename: string;
+  mime: string;
+  blob?: Blob;
+}): void {
   ensurePagehideCleanupBound();
-  const safeBytes = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  const previous = retainedBlobsById.get(params.id);
+  if (previous) {
+    // Keep any earlier objectUrl alive until its own timer/pagehide revokes it
+    // so an in-progress OS save sheet is never interrupted, but release its
+    // mobile share reference if superseded by a newer record for the same id.
+    previous.blob = undefined;
+  }
+  const safeBytes = Math.max(0, Number.isFinite(params.bytes) ? params.bytes : 0);
   const record: RetainedBlobRecord = {
-    url,
+    id: params.id,
+    url: params.url,
     bytes: safeBytes,
     expiresAt: Date.now() + BLOB_URL_REVOKE_DELAY_MS,
     timer: setTimeout(() => revokeRetainedBlob(record), BLOB_URL_REVOKE_DELAY_MS),
+    blob: params.blob,
+    filename: params.filename,
+    mime: params.mime,
   };
   (record.timer as { unref?: () => void })?.unref?.();
   retainedBlobs.add(record);
+  retainedBlobsById.set(record.id, record);
   retainedBlobBytes += safeBytes;
+  if (record.blob) {
+    notifyRetainedBlobChange(record.id, true);
+  }
 }
 
 function estimateMobileBudgetWaitSeconds(overflowBytes: number): number {
@@ -143,7 +316,7 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         const { total, totalIsExact } = resolveDecodedLength(response, request.sourceSizes?.[url]);
         const isMobile = isMobileBrowser();
         if (isMobile && total > MOBILE_BLOB_MAX_BYTES) {
-          throw new RangeError(formatDownloadText("err_mobile_blob_single_limit", request.locale));
+          throw new MobileBlobSizeLimitError(formatDownloadText("err_mobile_blob_single_limit", request.locale));
         }
         if (isMobile && (retainedBlobBytes >= MOBILE_BLOB_TOTAL_BUDGET_BYTES || (total > 0 && retainedBlobBytes + total > MOBILE_BLOB_TOTAL_BUDGET_BYTES))) {
           const overflow = Math.max(1, retainedBlobBytes + total - MOBILE_BLOB_TOTAL_BUDGET_BYTES);
@@ -185,7 +358,7 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
           loaded += value.byteLength;
           lastReceivedAt = Date.now();
           if (isMobile && loaded > MOBILE_BLOB_MAX_BYTES) {
-            throw new RangeError(formatDownloadText("err_mobile_blob_single_limit", request.locale));
+            throw new MobileBlobSizeLimitError(formatDownloadText("err_mobile_blob_single_limit", request.locale));
           }
           if (isMobile && retainedBlobBytes + loaded > MOBILE_BLOB_TOTAL_BUDGET_BYTES) {
             const waitSec = estimateMobileBudgetWaitSeconds(retainedBlobBytes + loaded - MOBILE_BLOB_TOTAL_BUDGET_BYTES);
@@ -199,7 +372,9 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
         throwIfAborted(signal);
         // Allocation or handoff failure must not retry every source and allocate the file again.
         materializing = true;
-        const objectUrl = URL.createObjectURL(new Blob(chunks, { type: type || "application/octet-stream" }));
+        const resolvedMime = type || "application/octet-stream";
+        const blob = new Blob(chunks, { type: resolvedMime });
+        const objectUrl = URL.createObjectURL(blob);
         chunks.length = 0;
         try {
           openSource(objectUrl, filename, false);
@@ -207,7 +382,14 @@ export async function downloadBlob(request: DownloadRequest, signal: AbortSignal
           try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
           throw handoffError;
         }
-        trackRetainedBlobUrl(objectUrl, loaded);
+        trackRetainedBlobUrl({
+          id: request.id,
+          url: objectUrl,
+          bytes: loaded,
+          filename,
+          mime: resolvedMime,
+          ...(isMobile ? { blob } : {}),
+        });
         publish({ status: "completed", loaded, total: total || loaded, totalIsExact: true, speed: 0 });
         return snapshot;
       } catch (error) {

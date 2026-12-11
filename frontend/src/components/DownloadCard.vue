@@ -16,8 +16,9 @@ const props = defineProps({
   locale: { type: String, default: 'zh-CN' },
   retryingFailed: { type: Boolean, default: false },
   cancellingAll: { type: Boolean, default: false },
+  mobileBlobActions: { type: Object, default: () => ({}) },
 })
-const emit = defineEmits(['cancel', 'cancel-all', 'retry', 'retry-failed', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder'])
+const emit = defineEmits(['cancel', 'cancel-all', 'retry', 'retry-failed', 'refresh', 'query', 'handoff', 'clear-completed', 'open-folder', 'share-file', 'resave-file'])
 const isEn = computed(() => props.locale === 'en')
 
 const filenameWarningRemediation = computed(() =>
@@ -225,6 +226,11 @@ const copyTiming = async () => {
 
 const isAttentionRequired = (item) =>
   !item.recoveryExpired && ['failed', 'interrupted', 'manual'].includes(item.status)
+const mobileBlobActionFor = (item) =>
+  item?.status === 'completed' && item?.transport === 'browser_blob'
+    ? props.mobileBlobActions?.[item.id] || null
+    : null
+const hasMobileBlobRescue = computed(() => props.downloads.some((item) => Boolean(mobileBlobActionFor(item))))
 const shouldAutoExpandDetails = (item) => isActive(item) || isAttentionRequired(item)
 const hasAttentionRequired = computed(() => props.downloads.some(isAttentionRequired))
 
@@ -259,10 +265,10 @@ watch(() => props.downloads.length, (count) => {
     expanded.value = false
   }
 })
-watch([expanded, activeCount, hasAttentionRequired, hovered, focused], () => {
+watch([expanded, activeCount, hasAttentionRequired, hasMobileBlobRescue, hovered, focused], () => {
   stopCollapseTimer()
   if (expanded.value && !activeCount.value && !hasAttentionRequired.value && !hovered.value && !focused.value) {
-    collapseTimer = setTimeout(() => { expanded.value = false }, 5000)
+    collapseTimer = setTimeout(() => { expanded.value = false }, hasMobileBlobRescue.value ? 20000 : 5000)
   }
 })
 onBeforeUnmount(stopCollapseTimer)
@@ -395,6 +401,48 @@ onBeforeUnmount(stopCollapseTimer)
           <div v-if="item.recoveryExpired" class="mt-2 text-xs text-slate-500 dark:text-slate-400">
             {{ isEn ? 'Unable to confirm download result; please check your browser downloads list.' : '无法确认下载结果，请查看浏览器下载列表。' }}
             <button type="button" @click="emit('query', item.id)" class="block mt-2 text-indigo-600 dark:text-indigo-400 hover:underline">{{ isEn ? 'Check status again' : '重新查询状态' }}</button>
+          </div>
+
+          <div
+            v-if="mobileBlobActionFor(item)"
+            data-mobile-blob-rescue
+            class="mt-2 rounded-lg border border-indigo-200/80 dark:border-indigo-800/60 bg-indigo-50/70 dark:bg-indigo-950/35 px-2.5 py-2 text-xs text-slate-700 dark:text-slate-200"
+          >
+            <div class="leading-snug">
+              {{
+                isEn
+                  ? 'If your mobile browser did not save automatically, tap Share / Save or Open source.'
+                  : '若手机浏览器未弹出保存，请点「分享 / 存相册」或「打开源链接」保存。'
+              }}
+            </div>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                v-if="mobileBlobActionFor(item).canShare"
+                type="button"
+                data-download-mobile-share
+                @click="emit('share-file', item.id)"
+                class="px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+              >
+                {{ isEn ? 'Share / Save' : '分享 / 存相册' }}
+              </button>
+              <button
+                type="button"
+                data-download-mobile-resave
+                @click="emit('resave-file', item.id)"
+                class="px-2 py-1 rounded-md text-xs font-medium border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100/70 dark:hover:bg-indigo-900/40 transition-colors"
+              >
+                {{ isEn ? 'Save again' : '重新保存' }}
+              </button>
+              <button
+                v-if="item.nativeAvailable && item.url"
+                type="button"
+                data-download-mobile-open-source
+                @click="emit('handoff', item.id)"
+                class="text-xs text-indigo-700 dark:text-indigo-300 hover:underline"
+              >
+                {{ isEn ? 'Open source' : '打开源链接' }}
+              </button>
+            </div>
           </div>
 
           <div v-if="item.status === 'downloading' && !item.recoveryExpired" class="mt-3 mb-2">

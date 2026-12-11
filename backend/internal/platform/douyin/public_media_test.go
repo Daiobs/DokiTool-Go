@@ -166,3 +166,113 @@ func TestPreparePublicMarksDouyinCDNSourcesAndPreservesAllRoutes(t *testing.T) {
 		t.Fatalf("expected non-douyin payload to pass through unchanged, err=%v", err)
 	}
 }
+
+func TestPreparePublicDemotesExperimentZjcdnAndSyncsDefault(t *testing.T) {
+	const (
+		now     int64 = 1800000000
+		vid           = "v0200fg10000dbl4sn7og65ijmfp8hm9"
+		normKey       = "/video/tos/cn/tos-cn-ve-15/oExp1IQP36i"
+	)
+	expURL := "https://v3-dy-ov-experiment.zjcdn.com/" + strings.Repeat("a", 32) + "/6a000001" + normKey + "/?a=1128"
+	healthyZj := "https://v5-hl-mly-ov.zjcdn.com/" + strings.Repeat("b", 32) + "/6a000001" + normKey + "/?a=1128"
+	healthyVod := "https://v11-weba.douyinvod.com/" + strings.Repeat("c", 32) + "/6a000001" + normKey + "/?a=1128"
+
+	// 1. AllowedBrowserFetchURL explicitly rejects *-ov-experiment.zjcdn.com while keeping normal zjcdn/douyinvod hosts.
+	if AllowedBrowserFetchURL(expURL) {
+		t.Fatalf("expected experiment zjcdn host %q to be excluded from browser_fetch=allowed", expURL)
+	}
+	if !AllowedBrowserFetchURL(healthyZj) || !AllowedBrowserFetchURL(healthyVod) {
+		t.Fatalf("expected healthy zjcdn & douyinvod hosts to remain browser_fetch=allowed")
+	}
+
+	// 2. End-to-end formatData -> adapt -> PublicView -> PreparePublic when upstream emits an
+	//    overseas experiment node first (no v3-web/v26-web): PreparePublic stably demotes
+	//    v3-dy-ov-experiment.zjcdn.com behind healthy CDN nodes, withholds browser_fetch="allowed",
+	//    and syncs item.default so ValidateEnvelopeAt passes cleanly.
+	buildPublicEnvelope := func(urlList array) unified.Object {
+		detail := object{
+			"desc": "Experiment CDN demotion test",
+			"video": object{
+				"duration":  15000,
+				"play_addr": object{"uri": vid},
+				"bit_rate": array{
+					object{
+						"gear_name": "normal_1080_0",
+						"bit_rate":  1773282,
+						"play_addr": object{
+							"width":     1080,
+							"height":    1920,
+							"data_size": 4194304,
+							"url_list":  urlList,
+						},
+					},
+				},
+			},
+		}
+		parser := New(nil, nil)
+		raw, err := parser.formatData(context.Background(), detail, "7704056737233449699")
+		if err != nil {
+			t.Fatalf("formatData failed: %v", err)
+		}
+		env := unified.PublicView(adapt(raw, "https://www.douyin.com/video/7704056737233449699", now), false, now)
+		if err := unified.ValidateEnvelopeAt(env, now); err != nil {
+			t.Fatalf("ValidateEnvelopeAt before PreparePublic failed: %v", err)
+		}
+		return env
+	}
+
+	raw := buildPublicEnvelope(array{expURL, healthyZj, healthyVod})
+	preDefault := unified.Map(child(first(child(raw, "data", "items")), "default"))
+	if !strings.Contains(unified.Str(preDefault["url"]), "v3-dy-ov-experiment.zjcdn.com") {
+		t.Fatalf("precondition failed: expected pre-PreparePublic default to start on experiment host, got %#v", preDefault)
+	}
+
+	out, err := PreparePublic(context.Background(), "douyin", raw, now)
+	if err != nil {
+		t.Fatalf("PreparePublic failed: %v", err)
+	}
+	if err := unified.ValidateEnvelopeAt(out, now); err != nil {
+		t.Fatalf("ValidateEnvelopeAt failed after demotion: %v", err)
+	}
+
+	item := unified.Map(unified.Slice(child(out, "data", "items"))[0])
+	sources := unified.Slice(child(first(child(item, "variants")), "delivery", "sources"))
+	if len(sources) != 3 {
+		t.Fatalf("expected all 3 sources preserved, got %d", len(sources))
+	}
+	wantHosts := []string{"v5-hl-mly-ov.zjcdn.com", "v11-weba.douyinvod.com", "v3-dy-ov-experiment.zjcdn.com"}
+	wantFetch := []string{"allowed", "allowed", ""}
+	for i := range wantHosts {
+		s := unified.Map(sources[i])
+		if u := unified.Str(s["url"]); !strings.Contains(u, wantHosts[i]) {
+			t.Fatalf("source[%d].url = %q, want host %q", i, u, wantHosts[i])
+		}
+		if gotFetch := unified.Str(s["browser_fetch"]); gotFetch != wantFetch[i] {
+			t.Fatalf("source[%d] (%s) browser_fetch = %q, want %q", i, wantHosts[i], gotFetch, wantFetch[i])
+		}
+	}
+	def := unified.Map(item["default"])
+	if !strings.Contains(unified.Str(def["url"]), "v5-hl-mly-ov.zjcdn.com") || unified.Str(def["source_id"]) != unified.Str(unified.Map(sources[0])["id"]) {
+		t.Fatalf("item.default not synced to demotion replacement: %#v", def)
+	}
+
+	// Idempotency check
+	out2, err := PreparePublic(context.Background(), "douyin", out, now)
+	if err != nil || !unified.Equal(out, out2) {
+		t.Fatalf("PreparePublic is not idempotent after demotion: err=%v", err)
+	}
+
+	// 3. Experiment-only variant preserves the sole source (never drops it) without browser_fetch="allowed".
+	solo := buildPublicEnvelope(array{expURL})
+	soloOut, err := PreparePublic(context.Background(), "douyin", solo, now)
+	if err != nil {
+		t.Fatalf("PreparePublic solo failed: %v", err)
+	}
+	if err := unified.ValidateEnvelopeAt(soloOut, now); err != nil {
+		t.Fatalf("ValidateEnvelopeAt solo failed: %v", err)
+	}
+	soloSources := unified.Slice(child(first(child(first(child(soloOut, "data", "items")), "variants")), "delivery", "sources"))
+	if len(soloSources) != 1 || unified.Str(unified.Map(soloSources[0])["browser_fetch"]) != "" {
+		t.Fatalf("solo experiment source must be retained without browser_fetch=allowed, got %#v", soloSources)
+	}
+}

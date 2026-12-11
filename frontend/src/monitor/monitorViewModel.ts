@@ -127,6 +127,8 @@ export interface MonitorKpiViewModel {
   todaySummary: TodayVsYesterdaySummary | null;
   effectiveSuccessRateText: string;
   rawSuccessRateText: string;
+  organicHeuristicRateText: string;
+  organicSubstripDetailText: string;
   slaKpiTone: "success" | "warn" | "danger";
   todayDeltaTotalText: string; todayDeltaTotalTone: "up" | "down" | "flat";
   todayDeltaRateText: string; todayDeltaRateTone: "up" | "down" | "flat";
@@ -486,6 +488,17 @@ export function buildMonitorKpiViewModel(
   const rawSuccessRateText = todaySummary
     ? formatPercent(todaySummary.ok, todaySummary.total, 1)
     : "—";
+  const organicHeuristicRateText =
+    !todaySummary ||
+    !todaySummary.syntheticBreakdownComplete ||
+    todaySummary.organicHeuristicRate === null
+      ? "—"
+      : `${todaySummary.organicHeuristicRate.toFixed(1)}%`;
+  const organicSubstripDetailText = !todaySummary
+    ? "—"
+    : !todaySummary.syntheticBreakdownComplete
+      ? "旧快照口径不完整"
+      : `${todaySummary.organicOk ?? 0}/${todaySummary.organicTotal}`;
   const effTone = rateToneClass(todaySummary?.effectiveSuccessRate ?? null);
   const slaKpiTone: "success" | "warn" | "danger" =
     effTone === "danger" ? "danger" : effTone === "warn" ? "warn" : "success";
@@ -538,7 +551,7 @@ export function buildMonitorKpiViewModel(
     themeButtonLabel: formatMonitorThemeLabel(currentTheme),
     credentialSourceLabel: formatCredentialSourceLabel(tokenSource),
     formattedFetchedTime: formatFetchedTimeShanghai(lastFetchedAt),
-    todaySummary, effectiveSuccessRateText, rawSuccessRateText, slaKpiTone,
+    todaySummary, effectiveSuccessRateText, rawSuccessRateText, organicHeuristicRateText, organicSubstripDetailText, slaKpiTone,
     todayDeltaTotalText, todayDeltaTotalTone,
     todayDeltaRateText, todayDeltaRateTone,
     todayDeltaEffectiveRateText, todayDeltaEffectiveRateTone,

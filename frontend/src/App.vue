@@ -479,6 +479,7 @@ const ensureVideoSelection = () => {
 
 const retryingFailedDownloads = ref(false);
 const cancellingAllDownloads = ref(false);
+const mobileBlobActions = ref({});
 let downloadCtrl;
 let mediaDownloadPromise;
 const ensureMediaDownload = () => {
@@ -498,6 +499,9 @@ const ensureMediaDownload = () => {
         },
         onCancellingAllChange: (v) => {
           cancellingAllDownloads.value = v;
+        },
+        onMobileBlobActionsChange: (v) => {
+          mobileBlobActions.value = v;
         },
         onRequireExtension: openExtensionModal,
         resolveItem,
@@ -544,6 +548,12 @@ const handleBrowserDownload = forwardDownloadAction("handleBrowserDownload");
 const handleClearCompleted = forwardDownloadAction("handleClearCompleted");
 const handleOpenDownloadFolder = forwardDownloadAction(
   "handleOpenDownloadFolder",
+);
+const handleShareMobileDownload = forwardDownloadAction(
+  "handleShareMobileDownload",
+);
+const handleResaveMobileDownload = forwardDownloadAction(
+  "handleResaveMobileDownload",
 );
 const downloadExternalMedia = forwardDownloadAction("downloadExternalMedia");
 
@@ -1309,6 +1319,7 @@ onUnmounted(() => {
       :locale="locale"
       :retrying-failed="retryingFailedDownloads"
       :cancelling-all="cancellingAllDownloads"
+      :mobile-blob-actions="mobileBlobActions"
       @cancel="handleCancelDownload"
       @cancel-all="handleCancelAllDownloads"
       @retry="handleRetryDownload"
@@ -1317,6 +1328,8 @@ onUnmounted(() => {
       @query="handleQueryDownload"
       @handoff="handleBrowserDownload"
       @open-folder="handleOpenDownloadFolder"
+      @share-file="handleShareMobileDownload"
+      @resave-file="handleResaveMobileDownload"
       @clear-completed="handleClearCompleted"
     />
 
