@@ -75,6 +75,7 @@ export interface BatchMediaAnalysis {
   hasImage: boolean;
   itemCount: number;
   readyItemCount: number;
+  deferredItemCount: number;
   unavailableItemCount: number;
   videoCount: number;
   imageCount: number;
@@ -725,7 +726,12 @@ export function analyzeBatchMedia(
   let imageCount = 0;
   let livePhotoCount = 0;
   let audioCount = 0;
+  let deliverableVideoCount = 0;
+  let deliverableImageCount = 0;
+  let deliverableLivePhotoCount = 0;
+  let deliverableAudioCount = 0;
   let readyItemCount = 0;
+  let deferredItemCount = 0;
   let extensionEligibleCount = 0;
   let extensionSkippedLivePhotoCount = 0;
   let extensionRequiredItemCount = 0;
@@ -756,6 +762,11 @@ export function analyzeBatchMedia(
       }
       if (itemPick.variant) {
         readyItemCount++;
+        if (item.type === "video") deliverableVideoCount++;
+        else if (item.type === "image") deliverableImageCount++;
+        else if (item.type === "live_photo") deliverableLivePhotoCount++;
+        else if (item.type === "audio") deliverableAudioCount++;
+
         if (item.type === "live_photo") {
           extensionSkippedLivePhotoCount++;
         } else if (itemPick.canExtensionDirect) {
@@ -770,29 +781,43 @@ export function analyzeBatchMedia(
         }
       }
     } else if (item.state === "deferred") {
-      readyItemCount++;
-      directWebItemCount++;
+      // Deferred multi-part items (e.g. Bilibili P2..PN) are NOT yet parsed and
+      // must never be counted as ready/direct-web items or trigger unbounded
+      // resolveItem loops from `/batch/`; users resolve them in Full Details.
+      deferredItemCount++;
     }
   }
-  const unavailableItemCount = Math.max(0, media.items.length - readyItemCount);
+  const unavailableItemCount = Math.max(
+    0,
+    media.items.length - readyItemCount - deferredItemCount,
+  );
   const subtitleCount = attachments.filter(
     (att) => att.role === "subtitle",
   ).length;
 
+  // Derive primaryKind from actually ready items whenever available so
+  // `[1 unavailable video, 2 ready images]` matches archive.ts `isAlbumWork`
+  // (`album`) instead of misclassifying as `mixed`.
+  const kindVideo = readyItemCount > 0 ? deliverableVideoCount : videoCount;
+  const kindImage = readyItemCount > 0 ? deliverableImageCount : imageCount;
+  const kindLive =
+    readyItemCount > 0 ? deliverableLivePhotoCount : livePhotoCount;
+  const kindAudio = readyItemCount > 0 ? deliverableAudioCount : audioCount;
+
   let primaryKind: BatchMediaKind = "video";
-  if (videoCount > 0 && (imageCount > 0 || livePhotoCount > 0)) {
+  if (kindVideo > 0 && (kindImage > 0 || kindLive > 0)) {
     primaryKind = "mixed";
-  } else if (videoCount > 0) {
+  } else if (kindVideo > 0) {
     primaryKind = "video";
-  } else if (imageCount > 0 && livePhotoCount > 0) {
+  } else if (kindImage > 0 && kindLive > 0) {
     primaryKind = "album";
-  } else if (livePhotoCount > 0) {
+  } else if (kindLive > 0) {
     primaryKind = "live_photo";
-  } else if (imageCount > 1) {
+  } else if (kindImage > 1) {
     primaryKind = "album";
-  } else if (imageCount === 1) {
+  } else if (kindImage === 1) {
     primaryKind = "image";
-  } else if (audioCount > 0) {
+  } else if (kindAudio > 0) {
     primaryKind = "audio";
   }
 
@@ -824,21 +849,21 @@ export function analyzeBatchMedia(
 
   let deliveryMode: BatchDeliveryMode = "unavailable";
   if (readyItemCount > 0) {
-    if (
-      directWebItemCount === 0 &&
-      extensionReadyItemCount === 0 &&
-      extensionRequiredItemCount > 0
-    ) {
+    // Fail-closed: if ANY ready item requires the extension (split video-only
+    // stream, DASH mux, adaptive HLS, or hard referer-blocked file) and the
+    // extension/capability is missing, never downgrade a mixed work to
+    // `direct_web` (which would silently deliver unmerged video-only streams
+    // or fail mid-batch). Users can still open Full Details to save direct items.
+    if (extensionRequiredItemCount > 0) {
       deliveryMode = "extension_required";
     } else if (
-      primaryItem &&
-      readyItem(primaryItem) &&
-      picked.variant &&
-      picked.needsExtension &&
-      picked.extensionReady
+      (primaryItem &&
+        readyItem(primaryItem) &&
+        picked.variant &&
+        picked.needsExtension &&
+        picked.extensionReady) ||
+      extensionReadyItemCount > 0
     ) {
-      deliveryMode = "extension_ready";
-    } else if (directWebItemCount === 0 && extensionReadyItemCount > 0) {
       deliveryMode = "extension_ready";
     } else {
       deliveryMode = "direct_web";
@@ -860,15 +885,16 @@ export function analyzeBatchMedia(
     author: media.author?.name?.trim() || "",
     coverUrl: extractCoverUrl(media, primaryItem),
     primaryKind,
-    hasVideo: videoCount > 0 || livePhotoCount > 0,
-    hasImage: imageCount > 0 || livePhotoCount > 0,
+    hasVideo: kindVideo > 0 || kindLive > 0,
+    hasImage: kindImage > 0 || kindLive > 0,
     itemCount: media.items.length,
     readyItemCount,
+    deferredItemCount,
     unavailableItemCount,
-    videoCount,
-    imageCount,
-    livePhotoCount,
-    audioCount,
+    videoCount: kindVideo,
+    imageCount: kindImage,
+    livePhotoCount: kindLive,
+    audioCount: kindAudio,
     subtitleCount,
     durationSec,
     qualityLabel: formatResolutionBadge(picked.variant),

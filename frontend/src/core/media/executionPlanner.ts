@@ -104,7 +104,10 @@ export function resolveExecutionPlan(
       usesExtension: false,
       requiresUpgradeNotice: option.whitelistedForExtension !== false,
       preActionNotice: "extension_mux_required",
-      reason: "extension_mux_required",
+      reason:
+        option.whitelistedForExtension === false
+          ? "mux_unwhitelisted"
+          : "extension_mux_required",
     };
   }
 
@@ -123,7 +126,7 @@ export function resolveExecutionPlan(
         channel: "blocked",
         canDownload: false,
         usesExtension: false,
-        requiresUpgradeNotice: true,
+        requiresUpgradeNotice: option.whitelistedForExtension !== false,
         preActionNotice: "extension_mux_required",
         reason: "client_mux_required",
       };
@@ -136,6 +139,39 @@ export function resolveExecutionPlan(
         requiresUpgradeNotice: false,
       };
     }
+    // Fail-closed precedence: hard referer-blocked (`browser_fetch: "blocked"`)
+    // and CORS-blocked streams must NEVER be downgraded to `web_sw_stream`
+    // simply because they also have a split audio track.
+    if (option.browserFetchBlocked === true) {
+      return {
+        channel: "blocked",
+        canDownload: false,
+        usesExtension: false,
+        requiresUpgradeNotice: option.whitelistedForExtension !== false,
+        preActionNotice:
+          option.whitelistedForExtension === false
+            ? "extension_direct_required"
+            : "extension_mux_required",
+        reason:
+          option.whitelistedForExtension === false
+            ? "direct_unwhitelisted"
+            : "extension_direct_required",
+      };
+    }
+    if (option.corsBlockedDirect && !option.hasTbvideo) {
+      return {
+        channel: "browser_direct",
+        canDownload: true,
+        usesExtension: false,
+        requiresUpgradeNotice: option.whitelistedForExtension !== false,
+        manualSaveRequired: true,
+        preActionNotice:
+          option.whitelistedForExtension === false
+            ? "cors_manual_save"
+            : "extension_mux_required",
+        reason: "cors_manual_save",
+      };
+    }
     return {
       channel:
         env.swMultiRangeAvailable !== false
@@ -145,7 +181,10 @@ export function resolveExecutionPlan(
       usesExtension: false,
       requiresUpgradeNotice: option.whitelistedForExtension !== false,
       preActionNotice: "extension_mux_required",
-      reason: "extension_mux_required",
+      reason:
+        option.whitelistedForExtension === false
+          ? "mux_unwhitelisted"
+          : "extension_mux_required",
     };
   }
 
@@ -194,9 +233,12 @@ export function resolveExecutionPlan(
       channel: "blocked",
       canDownload: false,
       usesExtension: false,
-      requiresUpgradeNotice: true,
+      requiresUpgradeNotice: option.whitelistedForExtension !== false,
       preActionNotice: "extension_direct_required",
-      reason: "extension_direct_required",
+      reason:
+        option.whitelistedForExtension === false
+          ? "direct_unwhitelisted"
+          : "extension_direct_required",
     };
   }
 
@@ -309,6 +351,11 @@ export function formatPreActionNoticeMessage(
       : "源站限制浏览器跨域直连（CORS），网页端需打开源链接另存；安装 Chrome 扩展可一键后台保存。";
   }
   if (notice === "extension_direct_required") {
+    if (options?.whitelistedForExtension === false) {
+      return en
+        ? "This Referer-protected CDN host is outside the extension download allowlist — copy the link or open the original post instead."
+        : "该防盗链媒体域名不在官方扩展下载白名单内，请复制直链或打开原作品保存。";
+    }
     if (mobile) {
       return en
         ? "This stream requires Referer protection — saving it directly requires the desktop Chrome/Edge DokiTool extension."
@@ -323,6 +370,11 @@ export function formatPreActionNoticeMessage(
           : "该媒体受防盗链 Referer 保护，安装 DokiTool Chrome 扩展即可直接保存。";
   }
   if (notice === "extension_mux_required") {
+    if (options?.whitelistedForExtension === false) {
+      return en
+        ? "This split audio/video host is outside the extension mux allowlist — download separate tracks or open the original post instead."
+        : "该音视频分离流域名不在官方扩展合流白名单内，请分开下载音视频或打开原作品。";
+    }
     if (mobile) {
       return en
         ? "Split audio/video streams require the desktop Chrome/Edge DokiTool extension for local lossless muxing."

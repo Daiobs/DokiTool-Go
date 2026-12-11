@@ -70,6 +70,7 @@ export interface BatchQueueItem {
   errorStatus?: number;
   errorRetryable?: boolean;
   extensionAction: "" | "install" | "upgrade";
+  desktopExtensionGuide?: boolean;
 }
 
 export interface BatchFetchResult {
@@ -958,6 +959,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
       let helperErrCode = "";
       let helperErrRetryable: boolean | undefined;
       let helperExtAction: "" | "install" | "upgrade" = "";
+      let helperDesktopExtGuide = false;
 
       if (clientAssistedKind === "youtube_helper") {
         const [{ extractYouTubeVideoId }, { runYouTubeHelperParse }] =
@@ -1008,11 +1010,28 @@ export function useBatchParser(options: UseBatchParserOptions) {
                 ytHelper &&
                 ytHelper.status !== "ready"
               ) {
+                const ytFallbackZh =
+                  ytHelper.status === "outdated"
+                    ? "当前 DokiTool Chrome 官方扩展版本过旧，请升级后再解析 YouTube"
+                    : ytHelper.status === "login_required"
+                      ? "该 YouTube 视频受账号或验证限制，零 Cookie 模式暂不支持解析"
+                      : "需要安装并启用 DokiTool Chrome 官方扩展以解析 YouTube";
+                const ytFallbackEn =
+                  ytHelper.status === "outdated"
+                    ? "Your DokiTool Chrome extension is outdated — upgrade to parse YouTube."
+                    : ytHelper.status === "login_required"
+                      ? "This YouTube video requires sign-in or verification and cannot be parsed in zero-cookie mode."
+                      : "Install and enable the official DokiTool Chrome extension to parse YouTube.";
+                const rawYtMsg = (ytHelper.message || "").trim();
+                const hasCjk = /[\u4e00-\u9fff]/.test(rawYtMsg);
+                helperErrLocalized = {
+                  zh: rawYtMsg && hasCjk ? rawYtMsg : ytFallbackZh,
+                  en: rawYtMsg && !hasCjk ? rawYtMsg : ytFallbackEn,
+                };
                 helperErrMessage =
-                  ytHelper.message ||
-                  (locale.value === "en"
-                    ? "Install the official DokiTool Chrome extension to parse YouTube."
-                    : "需要安装并启用 DokiTool Chrome 官方扩展以解析 YouTube");
+                  locale.value === "en"
+                    ? helperErrLocalized.en
+                    : helperErrLocalized.zh;
                 helperErrCode =
                   ytHelper.status === "login_required"
                     ? "LOGIN_REQUIRED"
@@ -1035,6 +1054,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
                 helperErrRetryable = meta.retryable;
               }
               if (meta?.localized) helperErrLocalized = meta.localized;
+              if (meta?.desktopExtensionGuide) helperDesktopExtGuide = true;
             },
           });
         } else {
@@ -1117,6 +1137,7 @@ export function useBatchParser(options: UseBatchParserOptions) {
               helperErrRetryable = meta.retryable;
             }
             if (meta?.localized) helperErrLocalized = meta.localized;
+            if (meta?.desktopExtensionGuide) helperDesktopExtGuide = true;
           },
         });
       } else {
@@ -1176,6 +1197,8 @@ export function useBatchParser(options: UseBatchParserOptions) {
           ? "Parsing failed. Please check the link and retry."
           : "解析执行失败，请检查链接后重试");
       item.extensionAction = helperExtAction;
+      item.desktopExtensionGuide =
+        helperDesktopExtGuide || helperErrCode === "HELPER_REQUIRED";
     } catch (error) {
       if (currentRun !== runSeq) {
         return;
@@ -1483,6 +1506,18 @@ export function useBatchParser(options: UseBatchParserOptions) {
     activeFilter.value = "all";
   }
 
+  const ZH_FALLBACK_BY_ERROR_CODE: Record<string, string> = {
+    HELPER_REQUIRED: "该平台需使用桌面端 Chrome 官方扩展解析",
+    UPSTREAM_BLOCKED: "上游平台访问受限，请稍后重试或打开原链接",
+    UPSTREAM_TIMEOUT: "解析请求超时，请重试",
+    RATE_LIMITED: "请求过于频繁，请稍后重试",
+    NO_MEDIA: "未从该链接解析到可下载的媒体资源",
+    NOT_FOUND: "未找到该作品或内容已被删除",
+    UNSUPPORTED_URL: "暂不支持解析该链接",
+    INVALID_URL: "链接格式无效，请检查后重试",
+    PARSE_FAILED: "解析执行失败，请检查链接后重试",
+  };
+
   function relocalizeItemsForLocale(nextLocale: string): void {
     const isEnLocale = nextLocale === "en";
     const i18n = getLoadedParseErrorI18n();
@@ -1496,16 +1531,31 @@ export function useBatchParser(options: UseBatchParserOptions) {
           item.errorMessage = isEnLocale
             ? item.errorLocalized.en
             : item.errorLocalized.zh;
-        } else if (i18n && (item.errorRawMessage || item.errorCode)) {
-          const localized = i18n.localizeApiErrorMessage(
-            item.errorRawMessage || "",
-            {
-              code: item.errorCode,
-              status: item.errorStatus,
-              locale: nextLocale,
-            },
-          );
-          if (localized) item.errorMessage = localized;
+        } else if (isEnLocale) {
+          if (i18n && (item.errorRawMessage || item.errorCode)) {
+            const localized = i18n.localizeApiErrorMessage(
+              item.errorRawMessage || "",
+              {
+                code: item.errorCode,
+                status: item.errorStatus,
+                locale: nextLocale,
+              },
+            );
+            if (localized) item.errorMessage = localized;
+          }
+        } else {
+          const raw = (item.errorRawMessage || "").trim();
+          const hasCjk = /[\u4e00-\u9fff]/.test(raw);
+          if (raw && hasCjk) {
+            item.errorMessage = raw;
+          } else {
+            const codeKey = String(item.errorCode || "").trim().toUpperCase();
+            if (codeKey && ZH_FALLBACK_BY_ERROR_CODE[codeKey]) {
+              item.errorMessage = ZH_FALLBACK_BY_ERROR_CODE[codeKey];
+            } else if (raw) {
+              item.errorMessage = raw;
+            }
+          }
         }
       }
     }

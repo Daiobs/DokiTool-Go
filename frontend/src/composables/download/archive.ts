@@ -58,15 +58,22 @@ export interface ExternalMediaDownloadOutcome {
   queuedCount: number;
   skippedLivePhotoCount: number;
   skippedUnavailableCount: number;
+  skippedDeferredCount: number;
   skippedUnsupportedCount: number;
+  skippedInFlightCount: number;
+  skippedExtensionRequiredCount: number;
   viaZip: boolean;
   deduped?: boolean;
+  notifiedByArchive?: boolean;
 }
 
 type HandoffBatchSummary = {
   queuedCount: number;
   skippedLivePhotoCount: number;
   skippedUnsupportedCount: number;
+  skippedInFlightCount?: number;
+  skippedExtensionRequiredCount?: number;
+  notifiedByArchive?: boolean;
 };
 
 type StreamingArchiveBuilder = (
@@ -1041,6 +1048,10 @@ export function createPublicDownloadActions(deps: {
   snapshotTarget?: (snapshot: ItemSnapshot, item: MediaItem) => DownloadTarget;
   isExtensionConnected?: () => Promise<boolean>;
   onRequireExtension?: () => void;
+  consumeLastEnqueueRejectReason?: () =>
+    | "in_flight"
+    | "extension_unavailable"
+    | null;
   enqueueItem: (
     snapshot: ItemSnapshot,
     retryId?: number,
@@ -1068,6 +1079,7 @@ export function createPublicDownloadActions(deps: {
     snapshotTarget,
     isExtensionConnected,
     onRequireExtension,
+    consumeLastEnqueueRejectReason,
     enqueueItem,
     archiveItems,
   } = deps;
@@ -1116,6 +1128,8 @@ export function createPublicDownloadActions(deps: {
       extensionOnlyHandoff?: boolean;
       preferExtensionDirect?: boolean;
       resolvedExtensionConnected?: boolean;
+      extraSkippedUnavailableCount?: number;
+      extraSkippedDeferredCount?: number;
       onHandoffSummary?: (summary: HandoffBatchSummary) => void;
     },
   ): Promise<boolean> {
@@ -1130,6 +1144,7 @@ export function createPublicDownloadActions(deps: {
         queuedCount: 0,
         skippedLivePhotoCount: 0,
         skippedUnsupportedCount: snapshots.length,
+        notifiedByArchive: Boolean(msg),
       });
       return false;
     }
@@ -1144,6 +1159,8 @@ export function createPublicDownloadActions(deps: {
         let acceptedCount = 0;
         let skippedLivePhotoCount = 0;
         let skippedUnsupportedCount = 0;
+        let skippedInFlightCount = 0;
+        let skippedExtensionRequiredCount = 0;
         for (const snapshot of snapshots) {
           if (snapshot.item.type === "live_photo") {
             skippedLivePhotoCount += 1;
@@ -1154,14 +1171,67 @@ export function createPublicDownloadActions(deps: {
             extensionOnly: true,
           });
           if (ok) acceptedCount += 1;
-          else skippedUnsupportedCount += 1;
+          else {
+            const reason = consumeLastEnqueueRejectReason?.();
+            if (reason === "in_flight") skippedInFlightCount += 1;
+            else if (reason === "extension_unavailable")
+              skippedExtensionRequiredCount += 1;
+            else skippedUnsupportedCount += 1;
+          }
         }
+        const extraUnavailable = handoffOptions.extraSkippedUnavailableCount ?? 0;
+        const extraDeferred = handoffOptions.extraSkippedDeferredCount ?? 0;
         handoffOptions.onHandoffSummary?.({
           queuedCount: acceptedCount,
           skippedLivePhotoCount,
           skippedUnsupportedCount,
+          skippedInFlightCount,
+          skippedExtensionRequiredCount,
+          notifiedByArchive: true,
         });
-        const skippedCount = skippedLivePhotoCount + skippedUnsupportedCount;
+        const en = getLocale() === "en";
+        const skipNotes: string[] = [];
+        if (skippedLivePhotoCount > 0) {
+          skipNotes.push(
+            en
+              ? `${skippedLivePhotoCount} Live Photo item(s)`
+              : `${skippedLivePhotoCount} 项实况照片`,
+          );
+        }
+        if (extraUnavailable > 0) {
+          skipNotes.push(
+            en
+              ? `${extraUnavailable} unavailable item(s)`
+              : `${extraUnavailable} 项不可用资源`,
+          );
+        }
+        if (extraDeferred > 0) {
+          skipNotes.push(
+            en
+              ? `${extraDeferred} deferred part(s) (open Full Details)`
+              : `${extraDeferred} 项待解析分 P（请打开完整详情）`,
+          );
+        }
+        if (skippedExtensionRequiredCount > 0) {
+          skipNotes.push(
+            en
+              ? `${skippedExtensionRequiredCount} item(s) require connected/updated extension`
+              : `${skippedExtensionRequiredCount} 项需连接或升级扩展`,
+          );
+        }
+        if (skippedUnsupportedCount > 0) {
+          skipNotes.push(
+            en
+              ? `${skippedUnsupportedCount} non-whitelisted/unsupported item(s)`
+              : `${skippedUnsupportedCount} 项非白名单或不支持条目`,
+          );
+        }
+        const totalSkipped =
+          skippedLivePhotoCount +
+          extraUnavailable +
+          extraDeferred +
+          skippedExtensionRequiredCount +
+          skippedUnsupportedCount;
         if (acceptedCount > 0) {
           const baseMsg = formatWebZipBlockedMessage(
             decision.reason,
@@ -1169,22 +1239,26 @@ export function createPublicDownloadActions(deps: {
             "ext_handoff",
           );
           const msg =
-            skippedCount > 0
-              ? getLocale() === "en"
-                ? `${baseMsg} (${acceptedCount} queued; ${skippedCount} non-whitelisted or Live Photo item(s) skipped)`
-                : `${baseMsg}（已派发 ${acceptedCount} 项，跳过 ${skippedCount} 项非白名单或实况条目）`
+            skipNotes.length > 0
+              ? en
+                ? `${baseMsg} (${acceptedCount} queued; ${totalSkipped} skipped: ${skipNotes.join("; ")})`
+                : `${baseMsg}（已派发 ${acceptedCount} 项，跳过 ${totalSkipped} 项：${skipNotes.join("、")}）`
               : baseMsg;
-          showToast(msg, "info", skippedCount > 0 ? 5000 : 4000);
+          showToast(msg, "info", skipNotes.length > 0 ? 5500 : 4000);
           return true;
         }
         const emptyExtMsg =
-          decision.reason === "size_limit_exceeded"
-            ? getLocale() === "en"
-              ? "Album exceeds the 500 MB Web ZIP limit and contains only Live Photos or non-whitelisted sources unavailable for extension batch handoff. Open Full Details to save in smaller batches or individually."
-              : "所选图集超过 500 MB 网页 ZIP 上限，且条目均为实况照片或非扩展白名单源，无法通过扩展批量直下；请打开完整详情分批勾选或逐项保存"
-            : getLocale() === "en"
-              ? "Web ZIP is unavailable and no items in this album are eligible for extension direct handoff (non-whitelisted or Live Photos). Open Full Details or copy direct links instead."
-              : "受浏览器 CORS 或防盗链限制无法打包 ZIP，且当前图集没有符合扩展白名单直下的条目（非白名单或实况照片），请打开完整详情或复制直链保存";
+          skippedExtensionRequiredCount > 0
+            ? en
+              ? "The DokiTool Chrome extension disconnected or needs an update to handle these items."
+              : "DokiTool Chrome 扩展已断开或需要升级后才能处理当前条目。"
+            : decision.reason === "size_limit_exceeded"
+              ? en
+                ? "Album exceeds the 500 MB Web ZIP limit and contains only Live Photos or non-whitelisted sources unavailable for extension batch handoff. Open Full Details to save in smaller batches or individually."
+                : "所选图集超过 500 MB 网页 ZIP 上限，且条目均为实况照片或非扩展白名单源，无法通过扩展批量直下；请打开完整详情分批勾选或逐项保存"
+              : en
+                ? "Web ZIP is unavailable and no items in this album are eligible for extension direct handoff (non-whitelisted or Live Photos). Open Full Details or copy direct links instead."
+                : "受浏览器 CORS 或防盗链限制无法打包 ZIP，且当前图集没有符合扩展白名单直下的条目（非白名单或实况照片），请打开完整详情或复制直链保存";
         showToast(emptyExtMsg, "warning", 5000);
         return false;
       }
@@ -1195,15 +1269,26 @@ export function createPublicDownloadActions(deps: {
       );
       let queuedCount = 0;
       let skippedUnsupportedCount = 0;
+      let skippedInFlightCount = 0;
+      let skippedExtensionRequiredCount = 0;
       for (const snapshot of snapshots) {
         const ok = await enqueueItem(snapshot);
         if (ok) queuedCount += 1;
-        else skippedUnsupportedCount += 1;
+        else {
+          const reason = consumeLastEnqueueRejectReason?.();
+          if (reason === "in_flight") skippedInFlightCount += 1;
+          else if (reason === "extension_unavailable")
+            skippedExtensionRequiredCount += 1;
+          else skippedUnsupportedCount += 1;
+        }
       }
       handoffOptions?.onHandoffSummary?.({
         queuedCount,
         skippedLivePhotoCount: 0,
         skippedUnsupportedCount,
+        skippedInFlightCount,
+        skippedExtensionRequiredCount,
+        notifiedByArchive: true,
       });
       return queuedCount > 0;
     }
@@ -1215,7 +1300,9 @@ export function createPublicDownloadActions(deps: {
     handoffOptions?.onHandoffSummary?.({
       queuedCount: 0,
       skippedLivePhotoCount: 0,
-      skippedUnsupportedCount: snapshots.length,
+      skippedUnsupportedCount: 0,
+      skippedExtensionRequiredCount: snapshots.length,
+      notifiedByArchive: true,
     });
     onRequireExtension?.();
     return false;
@@ -1229,6 +1316,8 @@ export function createPublicDownloadActions(deps: {
       extensionOnlyHandoff?: boolean;
       preferExtensionDirect?: boolean;
       batchIntent?: string;
+      extraSkippedUnavailableCount?: number;
+      extraSkippedDeferredCount?: number;
       onHandoffSummary?: (summary: HandoffBatchSummary) => void;
       onZipArchiveAccepted?: () => void;
       onDeduped?: () => void;
@@ -1578,11 +1667,18 @@ export function createPublicDownloadActions(deps: {
       return false;
     }
     const ver = versionForExternalMedia(media);
-    const deliverableItems = media.items.filter(
-      (it) => readyItem(it) || it.state === "deferred",
+    // Strictly deliver only `state: "ready"` items here. Deferred multi-part
+    // items (e.g. Bilibili P2..PN) must never trigger unbounded rate-limit-
+    // bypassing `/api/parse` storms from `/batch/`; users resolve them on demand
+    // inside Full Details.
+    const deliverableItems = media.items.filter((it) => readyItem(it));
+    const skippedDeferredCount = media.items.filter(
+      (it) => it.state === "deferred",
+    ).length;
+    const skippedUnavailableCount = Math.max(
+      0,
+      media.items.length - deliverableItems.length - skippedDeferredCount,
     );
-    const skippedUnavailableCount =
-      media.items.length - deliverableItems.length;
 
     if (deliverableItems.length === 0) {
       options?.onOutcome?.({
@@ -1590,12 +1686,25 @@ export function createPublicDownloadActions(deps: {
         readyItems: 0,
         queuedCount: 0,
         skippedLivePhotoCount: 0,
-        skippedUnavailableCount: media.items.length,
+        skippedUnavailableCount,
+        skippedDeferredCount,
         skippedUnsupportedCount: 0,
+        skippedInFlightCount: 0,
+        skippedExtensionRequiredCount: 0,
         viaZip: false,
       });
       if (!options?.extensionOnly) {
-        showToast(t("toast_no_downloadable_items"), "warning");
+        if (skippedDeferredCount > 0) {
+          showToast(
+            getLocale() === "en"
+              ? `Open Full Details to load and select quality for ${skippedDeferredCount} deferred part(s).`
+              : `该作品的 ${skippedDeferredCount} 个待解析分 P 请点击「完整详情」按需加载并选择清晰度下载。`,
+            "info",
+            5000,
+          );
+        } else {
+          showToast(t("toast_no_downloadable_items"), "warning");
+        }
       }
       return false;
     }
@@ -1622,6 +1731,8 @@ export function createPublicDownloadActions(deps: {
       let queuedCount = 0;
       let skippedLivePhotoCount = 0;
       let skippedUnsupportedCount = 0;
+      let skippedInFlightCount = 0;
+      let skippedExtensionRequiredCount = 0;
       for (const it of deliverableItems) {
         if (it.type === "live_photo") {
           skippedLivePhotoCount += 1;
@@ -1634,7 +1745,13 @@ export function createPublicDownloadActions(deps: {
           { preferExtensionDirect: true, extensionOnly: true },
         );
         if (ok) queuedCount += 1;
-        else skippedUnsupportedCount += 1;
+        else {
+          const reason = consumeLastEnqueueRejectReason?.();
+          if (reason === "in_flight") skippedInFlightCount += 1;
+          else if (reason === "extension_unavailable")
+            skippedExtensionRequiredCount += 1;
+          else skippedUnsupportedCount += 1;
+        }
       }
       options.onOutcome?.({
         totalItems: media.items.length,
@@ -1642,7 +1759,10 @@ export function createPublicDownloadActions(deps: {
         queuedCount,
         skippedLivePhotoCount,
         skippedUnavailableCount,
+        skippedDeferredCount,
         skippedUnsupportedCount,
+        skippedInFlightCount,
+        skippedExtensionRequiredCount,
         viaZip: false,
       });
       return queuedCount > 0;
@@ -1671,6 +1791,8 @@ export function createPublicDownloadActions(deps: {
           batchIntent: options?.preferExtensionDirect
             ? "external:ext-prefer"
             : "external:album",
+          extraSkippedUnavailableCount: skippedUnavailableCount,
+          extraSkippedDeferredCount: skippedDeferredCount,
           onHandoffSummary: (summary) => {
             handoffSummary = summary;
           },
@@ -1689,7 +1811,10 @@ export function createPublicDownloadActions(deps: {
           queuedCount: 0,
           skippedLivePhotoCount: 0,
           skippedUnavailableCount,
+          skippedDeferredCount,
           skippedUnsupportedCount: 0,
+          skippedInFlightCount: deliverableItems.length,
+          skippedExtensionRequiredCount: 0,
           viaZip: false,
           deduped: true,
         });
@@ -1708,12 +1833,17 @@ export function createPublicDownloadActions(deps: {
               : 0,
         skippedLivePhotoCount: summary?.skippedLivePhotoCount ?? 0,
         skippedUnavailableCount,
+        skippedDeferredCount,
         skippedUnsupportedCount: summary
           ? summary.skippedUnsupportedCount
           : accepted
             ? 0
             : deliverableItems.length,
+        skippedInFlightCount: summary?.skippedInFlightCount ?? 0,
+        skippedExtensionRequiredCount:
+          summary?.skippedExtensionRequiredCount ?? 0,
         viaZip: zipAccepted,
+        notifiedByArchive: Boolean(summary?.notifiedByArchive),
       });
       return accepted;
     }
@@ -1721,6 +1851,8 @@ export function createPublicDownloadActions(deps: {
     if (deliverableItems.length > 1) {
       let queuedCount = 0;
       let skippedUnsupportedCount = 0;
+      let skippedInFlightCount = 0;
+      let skippedExtensionRequiredCount = 0;
       for (const it of deliverableItems) {
         const ok = await enqueueItem(
           snapshotFromMedia(media, it, selectionForItem(it), ver),
@@ -1729,7 +1861,16 @@ export function createPublicDownloadActions(deps: {
           enqueueOpts,
         );
         if (ok) queuedCount += 1;
-        else skippedUnsupportedCount += 1;
+        else {
+          const reason = consumeLastEnqueueRejectReason?.();
+          if (reason === "in_flight") skippedInFlightCount += 1;
+          else if (reason === "extension_unavailable")
+            skippedExtensionRequiredCount += 1;
+          else skippedUnsupportedCount += 1;
+        }
+      }
+      if (queuedCount === 0 && skippedExtensionRequiredCount > 0) {
+        onRequireExtension?.();
       }
       options?.onOutcome?.({
         totalItems: media.items.length,
@@ -1737,7 +1878,10 @@ export function createPublicDownloadActions(deps: {
         queuedCount,
         skippedLivePhotoCount: 0,
         skippedUnavailableCount,
+        skippedDeferredCount,
         skippedUnsupportedCount,
+        skippedInFlightCount,
+        skippedExtensionRequiredCount,
         viaZip: false,
       });
       return queuedCount > 0;
@@ -1750,13 +1894,23 @@ export function createPublicDownloadActions(deps: {
       false,
       enqueueOpts,
     );
+    const singleReason = ok ? null : consumeLastEnqueueRejectReason?.();
+    const singleInFlight = singleReason === "in_flight";
+    const singleExtUnavailable = singleReason === "extension_unavailable";
+    if (!ok && singleExtUnavailable) {
+      onRequireExtension?.();
+    }
     options?.onOutcome?.({
       totalItems: media.items.length,
       readyItems: 1,
       queuedCount: ok ? 1 : 0,
       skippedLivePhotoCount: 0,
       skippedUnavailableCount,
-      skippedUnsupportedCount: ok ? 0 : 1,
+      skippedDeferredCount,
+      skippedUnsupportedCount:
+        ok || singleInFlight || singleExtUnavailable ? 0 : 1,
+      skippedInFlightCount: singleInFlight ? 1 : 0,
+      skippedExtensionRequiredCount: singleExtUnavailable ? 1 : 0,
       viaZip: false,
     });
     return ok;

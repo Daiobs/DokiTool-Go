@@ -17,6 +17,7 @@ import { invalidateExtensionPingCache } from "../src/services/extensionBridge.ts
 import { useBatchParser } from "../src/composables/useBatchParser.ts";
 import { useVideoParser } from "../src/composables/useVideoParser.ts";
 import { useVideoSelection } from "../src/composables/useVideoSelection.ts";
+import { useMediaDownload } from "../src/composables/useMediaDownload.ts";
 import { createRateLimitPacer } from "../src/core/rateLimitPacer.ts";
 import {
   EXTENSION_DECLARED_PERMISSIONS,
@@ -1043,4 +1044,867 @@ test("Area C: ExtensionGuidePage OS detection, Windows/macOS switching in upgrad
   assert.equal(modalHtml.includes("1006–1009"), false);
   assert.ok(modalHtml.includes('data-modal-guide-mode="install"'));
   assert.ok(modalHtml.includes('data-modal-guide-mode="upgrade"'));
+  assert.match(modalHtml, /extension-initiated media downloads and zero-cookie parse requests/i);
+});
+
+function makeRealDownloadStore(initialResult = null) {
+  let nextId = 1;
+  const downloads = reactive([]);
+  const resultData = ref(initialResult);
+  const resultVersion = ref(1);
+  return {
+    get resultData() {
+      return resultData.value;
+    },
+    set resultData(v) {
+      resultData.value = v;
+    },
+    get resultVersion() {
+      return resultVersion.value;
+    },
+    downloads,
+    addDownload(init) {
+      const id = nextId++;
+      downloads.push({ id, ...init });
+      return id;
+    },
+    updateDownload(id, patch) {
+      const item = downloads.find((d) => d.id === id);
+      if (item) Object.assign(item, patch);
+    },
+    removeDownload(id) {
+      const idx = downloads.findIndex((d) => d.id === id);
+      if (idx >= 0) downloads.splice(idx, 1);
+    },
+  };
+}
+
+test("Round 2 [212-P1-1]: real useMediaDownload blocks unmerged silent split video & mux in mixed works without extension/dash_mux", async () => {
+  const igSplitVideoUrl = "https://scontent-lax3-1.cdninstagram.com/v/t50.2886-16/split-hd-720.mp4";
+  const igSplitAudioUrl = "https://scontent-lax3-1.cdninstagram.com/v/t50.2886-16/split-audio.m4a";
+  const directImgUrl = "https://pbs.twimg.com/media/mixed-img.jpg";
+
+  const mixedSplitMedia = {
+    platform: "instagram",
+    content_id: "ig-mix-1",
+    title: "Instagram Mixed Carousel",
+    source_url: "https://www.instagram.com/p/demo123/",
+    default_item_id: "v-split",
+    attachments: [
+      {
+        id: "mux-audio-v-split",
+        role: "background_audio",
+        title: "Original Audio (M4A)",
+        resource: {
+          id: "aud-1",
+          role: "audio",
+          metadata: { extension: "m4a", mime_type: "audio/mp4", audio_codec: "mp4a.40.2" },
+          delivery: {
+            kind: "file",
+            sources: [{ id: "sa1", url: igSplitAudioUrl, access: "direct", browser_fetch: "allowed" }],
+          },
+        },
+      },
+    ],
+    items: [
+      {
+        id: "v-split",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "vv-720", source_id: "sv1", url: igSplitVideoUrl },
+        variants: [
+          {
+            id: "vv-720",
+            state: "ready",
+            label: "720p",
+            metadata: { extension: "mp4", mime_type: "video/mp4", height: 720, has_audio: false },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "sv1", url: igSplitVideoUrl, access: "direct", browser_fetch: "allowed" }],
+            },
+          },
+        ],
+      },
+      {
+        id: "img-2",
+        index: 2,
+        type: "image",
+        state: "ready",
+        default: { variant_id: "vi-2", source_id: "si2", url: directImgUrl },
+        variants: [
+          {
+            id: "vi-2",
+            state: "ready",
+            label: "orig",
+            metadata: { extension: "jpg", mime_type: "image/jpeg" },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "si2", url: directImgUrl, access: "direct", browser_fetch: "allowed" }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  // 1) Analysis must stay fail-closed (`extension_required`), matching Base SHA counterfactual
+  const noExtAnalysis = analyzeBatchMedia(mixedSplitMedia, {
+    extensionConnected: false,
+    extensionCapabilities: [],
+  });
+  assert.equal(noExtAnalysis.deliveryMode, "extension_required");
+  assert.equal(noExtAnalysis.requiresExtension, true);
+
+  const outdatedExtAnalysis = analyzeBatchMedia(mixedSplitMedia, {
+    extensionConnected: true,
+    extensionVersion: "0.1.0",
+    extensionCapabilities: ["direct_download"], // missing dash_mux
+  });
+  assert.equal(outdatedExtAnalysis.deliveryMode, "extension_required");
+  assert.equal(outdatedExtAnalysis.requiresExtension, true);
+
+  // Also verify [Bilibili DASH mux + direct image] without extension stays `extension_required`
+  const biliMuxMixed = {
+    platform: "bilibili",
+    content_id: "BV1mix",
+    title: "Bili Mux + Image",
+    default_item_id: "b-mux",
+    items: [
+      {
+        id: "b-mux",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "mux-1080" },
+        variants: [
+          {
+            id: "mux-1080",
+            state: "ready",
+            label: "1080p",
+            metadata: { extension: "mp4", height: 1080, has_audio: true },
+            delivery: {
+              kind: "mux",
+              output_container: "mp4",
+              resources: [
+                { id: "v", role: "video", delivery: { kind: "file", sources: [{ id: "vs", url: "https://upos-sz-mirrorcos.bilivideo.com/v.m4s" }] } },
+                { id: "a", role: "audio", delivery: { kind: "file", sources: [{ id: "as", url: "https://upos-sz-mirrorcos.bilivideo.com/a.m4s" }] } },
+              ],
+            },
+          },
+        ],
+      },
+      mixedSplitMedia.items[1],
+    ],
+  };
+  const biliNoExt = analyzeBatchMedia(biliMuxMixed, {
+    extensionConnected: false,
+    extensionCapabilities: [],
+  });
+  assert.equal(biliNoExt.deliveryMode, "extension_required");
+  assert.equal(biliNoExt.requiresExtension, true);
+
+  // 2) Defense-in-depth: REAL useMediaDownload (zero mocked enqueueItem) must NEVER download unmerged silent split video!
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  const fetchedUrls = [];
+  globalThis.chrome = undefined;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : String(input?.url || "");
+    fetchedUrls.push(url);
+    return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+      status: 200,
+      headers: { "content-type": "image/jpeg", "content-length": "4" },
+    });
+  };
+  try {
+    invalidateExtensionPingCache();
+    const store = makeRealDownloadStore();
+    const selection = useVideoSelection({ videoStore: store });
+    const toasts = [];
+    let requireExtCalls = 0;
+    const dl = useMediaDownload({
+      videoStore: store,
+      selection,
+      resolveItem: async (it) => it,
+      showToast: (msg, type) => toasts.push({ msg, type }),
+      onRequireExtension: () => {
+        requireExtCalls += 1;
+      },
+    });
+    let outcome = null;
+    await dl.downloadExternalMedia(mixedSplitMedia, {
+      selection: noExtAnalysis.primarySelection,
+      itemSelections: noExtAnalysis.itemSelections,
+      onOutcome: (o) => {
+        outcome = o;
+      },
+    });
+    assert.ok(outcome);
+    assert.equal(outcome.skippedExtensionRequiredCount, 1, "unmerged split video must be blocked as extension_required");
+    assert.equal(outcome.skippedUnsupportedCount, 0, "must not misclassify split video as unsupported");
+    assert.equal(
+      fetchedUrls.some((u) => u.includes("split-hd-720.mp4")),
+      false,
+      "must NEVER fetch or download unmerged video-only stream",
+    );
+    assert.equal(
+      store.downloads.some((d) => d.status === "failed"),
+      false,
+      "blocked split video must not leak a stuck failed card",
+    );
+
+    // Direct call on [Bilibili DASH mux + image] without extension: mux must be skipped cleanly as extension_required, zero failed card!
+    const store2 = makeRealDownloadStore();
+    const selection2 = useVideoSelection({ videoStore: store2 });
+    const dl2 = useMediaDownload({
+      videoStore: store2,
+      selection: selection2,
+      resolveItem: async (it) => it,
+      showToast: () => {},
+      onRequireExtension: () => {
+        requireExtCalls += 1;
+      },
+    });
+    let muxOutcome = null;
+    await dl2.downloadExternalMedia(biliMuxMixed, {
+      selection: biliNoExt.primarySelection,
+      itemSelections: biliNoExt.itemSelections,
+      onOutcome: (o) => {
+        muxOutcome = o;
+      },
+    });
+    assert.ok(muxOutcome);
+    assert.equal(muxOutcome.skippedExtensionRequiredCount, 1);
+    assert.equal(muxOutcome.skippedUnsupportedCount, 0);
+    assert.equal(store2.downloads.some((d) => d.status === "failed"), false);
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+    invalidateExtensionPingCache();
+  }
+});
+
+test("Round 2 [212-P1-2] & [212-P2-5]: real useMediaDownload skips deferred multi-P items (0 resolveItem storm) and cleans up mid-batch extensionOnly disconnects", async () => {
+  const bili5P = {
+    platform: "bilibili",
+    content_id: "BV15pDemo",
+    title: "Bilibili 5P Course",
+    source_url: "https://www.bilibili.com/video/BV15pDemo",
+    default_item_id: "p1",
+    items: [
+      {
+        id: "p1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "p1-1080-mux" },
+        variants: [
+          {
+            id: "p1-1080-mux",
+            state: "ready",
+            label: "1080p",
+            metadata: { extension: "mp4", height: 1080, has_audio: true },
+            delivery: {
+              kind: "mux",
+              output_container: "mp4",
+              resources: [
+                { id: "v", role: "video", delivery: { kind: "file", sources: [{ id: "vs", url: "https://upos-sz-mirrorcos.bilivideo.com/p1-v.m4s" }] } },
+                { id: "a", role: "audio", delivery: { kind: "file", sources: [{ id: "as", url: "https://upos-sz-mirrorcos.bilivideo.com/p1-a.m4s" }] } },
+              ],
+            },
+          },
+        ],
+      },
+      { id: "p2", index: 2, type: "video", state: "deferred", title: "P2" },
+      { id: "p3", index: 3, type: "video", state: "deferred", title: "P3" },
+      { id: "p4", index: 4, type: "video", state: "deferred", title: "P4" },
+      { id: "p5", index: 5, type: "video", state: "deferred", title: "P5" },
+    ],
+  };
+
+  // 1) analyzeBatchMedia separates ready (1) vs deferred (4) accurately
+  const analysis = analyzeBatchMedia(bili5P, {
+    extensionConnected: true,
+    extensionVersion: "0.1.19",
+    extensionCapabilities: ["dash_mux", "direct_download", "hls_download"],
+  });
+  assert.equal(analysis.itemCount, 5);
+  assert.equal(analysis.readyItemCount, 1);
+  assert.equal(analysis.deferredItemCount, 4);
+  assert.equal(analysis.unavailableItemCount, 0);
+  assert.equal(analysis.extensionEligibleCount, 1);
+
+  // 2) Real useMediaDownload with connected extension: 0 resolveItem calls, 1 mux enqueued (no 720P downgrade), skippedDeferredCount = 4
+  const prevChrome = globalThis.chrome;
+  let extConnected = true;
+  const enqueuedPayloads = [];
+  globalThis.chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(_extId, msg, cb) {
+        if (msg.type === "WEB_EXT_PING") {
+          if (!extConnected) {
+            cb({ ok: false, error: "disconnected" });
+            return;
+          }
+          cb({
+            ok: true,
+            data: {
+              version: "0.1.19",
+              extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+              capabilities: ["dash_mux", "direct_download", "hls_download"],
+            },
+          });
+          return;
+        }
+        if (msg.type === "WEB_EXT_ENQUEUE_MEDIA") {
+          if (!extConnected) {
+            cb({ ok: false, code: "EXTENSION_UNAVAILABLE", error: "disconnected" });
+            return;
+          }
+          enqueuedPayloads.push(msg.payload);
+          cb({ ok: true, data: { taskId: `task-${enqueuedPayloads.length}` } });
+          return;
+        }
+        if (msg.type === "WEB_EXT_GET_TASK_STATUS") {
+          cb({ ok: true, data: { status: "completed", phase: "completed", progress: 100 } });
+          return;
+        }
+        cb({ ok: false, error: "unexpected" });
+      },
+    },
+  };
+  try {
+    invalidateExtensionPingCache();
+    let resolveCalls = 0;
+    const store = makeRealDownloadStore();
+    const selection = useVideoSelection({ videoStore: store });
+    const toasts = [];
+    const dl = useMediaDownload({
+      videoStore: store,
+      selection,
+      resolveItem: async (it) => {
+        resolveCalls += 1;
+        return it;
+      },
+      showToast: (msg, type) => toasts.push({ msg, type }),
+    });
+
+    let outcome = null;
+    const ok = await dl.downloadExternalMedia(bili5P, {
+      selection: analysis.primarySelection,
+      itemSelections: analysis.itemSelections,
+      preferExtensionDirect: true,
+      extensionOnly: true,
+      onOutcome: (o) => {
+        outcome = o;
+      },
+    });
+    assert.equal(ok, true);
+    assert.equal(resolveCalls, 0, "must NEVER fire unpaced resolveItem requests for deferred parts");
+    assert.equal(enqueuedPayloads.length, 1);
+    assert.equal(enqueuedPayloads[0].kind, "dash_mux");
+    assert.equal(outcome.queuedCount, 1);
+    assert.equal(outcome.skippedDeferredCount, 4);
+    assert.equal(outcome.skippedUnsupportedCount, 0);
+
+    // 3) [212-P2-5] Mid-batch disconnect during extensionOnly: 0 failed cards leaked, 0 per-item toast spam, classified as skippedExtensionRequiredCount
+    extConnected = false;
+    invalidateExtensionPingCache();
+    const storeDisc = makeRealDownloadStore();
+    const selDisc = useVideoSelection({ videoStore: storeDisc });
+    const discToasts = [];
+    let reqExtCalls = 0;
+    const dlDisc = useMediaDownload({
+      videoStore: storeDisc,
+      selection: selDisc,
+      resolveItem: async (it) => it,
+      showToast: (msg, type) => discToasts.push({ msg, type }),
+      onRequireExtension: () => {
+        reqExtCalls += 1;
+      },
+    });
+    let discOutcome = null;
+    const discOk = await dlDisc.downloadExternalMedia(bili5P, {
+      selection: analysis.primarySelection,
+      itemSelections: analysis.itemSelections,
+      preferExtensionDirect: true,
+      extensionOnly: true,
+      onOutcome: (o) => {
+        discOutcome = o;
+      },
+    });
+    assert.equal(discOk, false);
+    assert.equal(storeDisc.downloads.length, 0, "extensionOnly disconnect must not leak stuck failed cards");
+    assert.equal(discToasts.length, 0, "extensionOnly disconnect must not spam per-item toasts");
+    assert.equal(reqExtCalls, 0, "extensionOnly disconnect must not spam per-item modal pops");
+    assert.equal(discOutcome.skippedExtensionRequiredCount, 1);
+    assert.equal(discOutcome.skippedUnsupportedCount, 0);
+  } finally {
+    globalThis.chrome = prevChrome;
+    invalidateExtensionPingCache();
+  }
+});
+
+test("Round 2 [212-P1-3]: HeroSection mobile preserves DRM, fb.watch, geo, zero-cookie login/age, and non-cooperative UPSTREAM_BLOCKED guidance", async () => {
+  const parseErrorLoader = await import("../src/utils/parseErrorLoader.ts");
+  await parseErrorLoader.loadParseErrorHelpers();
+  const HeroSection = await loadSfc(
+    new URL("../src/components/HeroSection.vue", import.meta.url),
+    {
+      resolve: (spec) =>
+        spec.endsWith("/apiConfig") ? { apiConfig: { baseUrl: "" } } : undefined,
+      modules: {
+        "./AppIcon.vue": { default: { render: () => h("i") } },
+        "../utils/parseErrorLoader": parseErrorLoader,
+      },
+    },
+  );
+  const renderMobileHero = (props) =>
+    renderToString(
+      createSSRApp({
+        render: () =>
+          h(HeroSection, {
+            isMobile: true,
+            isError: true,
+            parseErrorCode: "UPSTREAM_BLOCKED",
+            locale: "en",
+            currentPlatform: "all",
+            ...props,
+          }),
+      }),
+    );
+
+  // 1) DRM must NOT tell mobile user to install desktop Chrome extension
+  const drmHtml = await renderMobileHero({
+    inputUrl: "https://example.com/drm-video",
+    parseError: "This video is protected by DRM encryption",
+    parseErrorRetryable: false,
+  });
+  assert.match(drmHtml, /DRM-Protected Content/);
+  assert.match(drmHtml, /does not bypass DRM/);
+  assert.doesNotMatch(drmHtml, /cooperative parsing requires desktop Chrome/i);
+
+  // 2) fb.watch short link must preserve browser expansion guidance
+  const fbHtml = await renderMobileHero({
+    inputUrl: "https://fb.watch/abc123/",
+    parseError: "Please open fb.watch link in browser first",
+    parseErrorRetryable: false,
+  });
+  assert.match(fbHtml, /Short Link Needs Browser Expansion/);
+  assert.match(fbHtml, /facebook\.com/);
+  assert.doesNotMatch(fbHtml, /cooperative parsing requires desktop Chrome/i);
+
+  // 3) Geo-restricted must preserve region notice
+  const geoHtml = await renderMobileHero({
+    inputUrl: "https://www.bilibili.com/video/BV1geo",
+    parseError: "Video is geo-restricted and unavailable in your region",
+    parseErrorRetryable: false,
+  });
+  assert.match(geoHtml, /Region-Restricted Content/);
+  assert.doesNotMatch(geoHtml, /cooperative parsing requires desktop Chrome/i);
+
+  // 4) Age/login/private must preserve zero-cookie policy statement
+  const ageHtml = await renderMobileHero({
+    inputUrl: "https://x.com/user/status/123",
+    parseError: "This post is age-restricted and requires sign-in",
+    parseErrorRetryable: false,
+  });
+  assert.match(ageHtml, /Account or Age Restriction/);
+  assert.match(ageHtml, /zero-cookie/i);
+  assert.doesNotMatch(ageHtml, /cooperative parsing requires desktop Chrome/i);
+
+  // 5) Non-cooperative platform retryable UPSTREAM_BLOCKED must NOT claim cooperative desktop extension is required
+  const douyinHtml = await renderMobileHero({
+    inputUrl: "https://www.douyin.com/video/7400000000000000001",
+    parseError: "Upstream risk control blocked request",
+    parseErrorRetryable: true,
+  });
+  assert.doesNotMatch(douyinHtml, /cooperative parsing requires desktop Chrome/i);
+  assert.doesNotMatch(douyinHtml, /Chrome MV3 extension/i);
+
+  // 6) Cooperative TikTok with extensionAction="install" DOES show mobile desktop Chrome/Edge guidance
+  const tiktokHtml = await renderMobileHero({
+    inputUrl: "https://www.tiktok.com/@demo/video/7400000000000000001",
+    parseError: "Server egress blocked",
+    parseErrorRetryable: false,
+    extensionAction: "install",
+  });
+  assert.match(tiktokHtml, /desktop Chrome\/Edge/i);
+});
+
+test("Round 2 [212-P1-4], [212-P2-3] & [212-P2-6]: executionPlanner precedence/unwhitelisted guard & ResultSection mux-only default:null + mobile ZIP notice", async () => {
+  const noExtEnv = {
+    extensionConnected: false,
+    extensionVersion: "",
+    extensionCapabilities: [],
+    swMultiRangeAvailable: true,
+  };
+  const latestExtEnv = {
+    extensionConnected: true,
+    extensionVersion: "0.1.19",
+    extensionCapabilities: ["dash_mux", "direct_download", "hls_download", "youtube_mux", "youtube_parse", "tiktok_parse"],
+    swMultiRangeAvailable: true,
+  };
+
+  // 1) [212-P1-4] Non-YouTube hasSplitMuxPair MUST NOT bypass browserFetchBlocked or corsBlockedDirect
+  const splitBlocked = resolveExecutionPlan(
+    {
+      deliveryKind: "file",
+      hasSplitMuxPair: true,
+      requiresClientSession: false,
+      browserFetchBlocked: true,
+      whitelistedForExtension: true,
+    },
+    noExtEnv,
+  );
+  assert.equal(splitBlocked.channel, "blocked");
+  assert.equal(splitBlocked.canDownload, false);
+
+  const splitCors = resolveExecutionPlan(
+    {
+      deliveryKind: "file",
+      hasSplitMuxPair: true,
+      requiresClientSession: false,
+      corsBlockedDirect: true,
+      whitelistedForExtension: true,
+    },
+    noExtEnv,
+  );
+  assert.equal(splitCors.channel, "browser_direct");
+  assert.equal(splitCors.manualSaveRequired, true);
+
+  // 2) [212-P1-4] Non-whitelisted host MUST set requiresUpgradeNotice=false & NEVER tell latest-extension user to upgrade
+  const unwhitelistedBlocked = resolveExecutionPlan(
+    {
+      deliveryKind: "file",
+      browserFetchBlocked: true,
+      whitelistedForExtension: false,
+    },
+    latestExtEnv,
+  );
+  assert.equal(unwhitelistedBlocked.channel, "blocked");
+  assert.equal(unwhitelistedBlocked.requiresUpgradeNotice, false);
+  const unwhitelistedMsg = formatPreActionNoticeMessage(
+    unwhitelistedBlocked.preActionNotice,
+    "en",
+    { isExtensionConnected: true, whitelistedForExtension: false },
+  );
+  assert.doesNotMatch(unwhitelistedMsg, /upgrade/i);
+  assert.match(unwhitelistedMsg, /allowlist/i);
+
+  // 3) Real ResultSection.vue SSR checks for [212-P1-4], [212-P2-3], and [212-P2-6]
+  const ResultSection = await loadSfc(
+    new URL("../src/components/ResultSection.vue", import.meta.url),
+    {
+      resolve: (spec) =>
+        spec.endsWith("/apiConfig") ? { apiConfig: { baseUrl: "" } } : undefined,
+      modules: {
+        "./AppIcon.vue": { default: { render: () => h("i") } },
+        "./CapabilityUpgradeNotice.vue": { default: { render: () => h("div") } },
+        "../utils/extendedIconPaths": {},
+      },
+    },
+  );
+
+  // 3a) [212-P2-3] mux-only video with default:null on initial render with outdated extension shows upgrade guidance!
+  const muxOnlyMedia = {
+    platform: "bilibili",
+    content_id: "BV1muxOnly",
+    title: "Bilibili 1080P Mux Only",
+    default_item_id: "v1",
+    items: [
+      {
+        id: "v1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: null,
+        default_unavailable_reason: "processing_required",
+        variants: [
+          {
+            id: "mux-1080",
+            state: "ready",
+            label: "1080p",
+            metadata: { extension: "mp4", height: 1080, has_audio: true },
+            delivery: {
+              kind: "mux",
+              output_container: "mp4",
+              resources: [
+                { id: "v", role: "video", delivery: { kind: "file", sources: [{ id: "vs", url: "https://upos-sz-mirrorcos.bilivideo.com/v.m4s" }] } },
+                { id: "a", role: "audio", delivery: { kind: "file", sources: [{ id: "as", url: "https://upos-sz-mirrorcos.bilivideo.com/a.m4s" }] } },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const muxStore = makeRealDownloadStore(muxOnlyMedia);
+  const muxSel = useVideoSelection({ videoStore: muxStore });
+  muxSel.reset();
+  const outdatedMuxHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ResultSection, {
+          resultData: muxOnlyMedia,
+          resultVersion: 1,
+          selection: muxSel,
+          formatNumber: String,
+          formatDuration: String,
+          locale: "en",
+          isMobile: false,
+          extensionState: {
+            connected: true,
+            version: "0.1.0",
+            extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+            capabilities: ["direct_download"], // missing dash_mux
+            useSaveFilePicker: false,
+          },
+          latestExtensionVersion: "0.1.19",
+        }),
+    }),
+  );
+  assert.match(outdatedMuxHtml, /data-preaction-delivery-hint/);
+  assert.match(outdatedMuxHtml, /Upgrade/i);
+  assert.match(outdatedMuxHtml, /data-testid="extension-install-hint"/);
+
+  // 3b) [212-P1-4] Latest v0.1.19 user with non-whitelisted browser_fetch:blocked file MUST NOT see "Upgrade extension"
+  const unwhitelistedMedia = {
+    platform: "ytgeneric",
+    content_id: "unwl-1",
+    title: "Unwhitelisted Blocked Video",
+    default_item_id: "v1",
+    items: [
+      {
+        id: "v1",
+        index: 1,
+        type: "video",
+        state: "ready",
+        default: { variant_id: "vv1", source_id: "s1", url: "https://unwhitelisted-cdn.example.net/v.mp4" },
+        variants: [
+          {
+            id: "vv1",
+            state: "ready",
+            label: "720p",
+            metadata: { extension: "mp4", has_audio: true },
+            delivery: {
+              kind: "file",
+              sources: [{ id: "s1", url: "https://unwhitelisted-cdn.example.net/v.mp4", access: "direct", browser_fetch: "blocked" }],
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const unwlStore = makeRealDownloadStore(unwhitelistedMedia);
+  const unwlSel = useVideoSelection({ videoStore: unwlStore });
+  unwlSel.reset();
+  const unwlHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ResultSection, {
+          resultData: unwhitelistedMedia,
+          resultVersion: 1,
+          selection: unwlSel,
+          formatNumber: String,
+          formatDuration: String,
+          locale: "en",
+          isMobile: false,
+          extensionState: {
+            connected: true,
+            version: "0.1.19",
+            extensionId: "ihamkldlkdibleacagiejklpfofapkpo",
+            capabilities: ["dash_mux", "direct_download", "hls_download", "youtube_mux", "youtube_parse", "tiktok_parse"],
+            useSaveFilePicker: false,
+          },
+          latestExtensionVersion: "0.1.19",
+        }),
+    }),
+  );
+  assert.doesNotMatch(unwlHtml, /Upgrade extension/i);
+  assert.doesNotMatch(unwlHtml, /upgrade your DokiTool Chrome extension/i);
+
+  // 3c) [212-P2-6] Mobile multi-image CORS-blocked album shows desktop Chrome/Edge mobile copy
+  const pinGallery = {
+    platform: "pinterest",
+    content_id: "pin-gal-mob",
+    title: "Mobile Pinterest Gallery",
+    default_item_id: "i1",
+    items: [
+      {
+        id: "i1",
+        index: 1,
+        type: "image",
+        state: "ready",
+        default: { variant_id: "v1", source_id: "s1", url: "https://i.pinimg.com/originals/1.jpg" },
+        variants: [{ id: "v1", state: "ready", delivery: { kind: "file", sources: [{ id: "s1", url: "https://i.pinimg.com/originals/1.jpg", access: "direct" }] } }],
+      },
+      {
+        id: "i2",
+        index: 2,
+        type: "image",
+        state: "ready",
+        default: { variant_id: "v2", source_id: "s2", url: "https://i.pinimg.com/originals/2.jpg" },
+        variants: [{ id: "v2", state: "ready", delivery: { kind: "file", sources: [{ id: "s2", url: "https://i.pinimg.com/originals/2.jpg", access: "direct" }] } }],
+      },
+    ],
+  };
+  const galStore = makeRealDownloadStore(pinGallery);
+  const galSel = useVideoSelection({ videoStore: galStore });
+  galSel.reset();
+  const mobGalHtml = await renderToString(
+    createSSRApp({
+      render: () =>
+        h(ResultSection, {
+          resultData: pinGallery,
+          resultVersion: 1,
+          selection: galSel,
+          formatNumber: String,
+          formatDuration: String,
+          locale: "en",
+          isMobile: true,
+          extensionState: { connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false },
+          latestExtensionVersion: "0.1.19",
+        }),
+    }),
+  );
+  assert.match(mobGalHtml, /desktop Chrome\/Edge/i);
+});
+
+test("Round 2 [212-P2-1], [212-P2-2] & [212-P2-4]: album parity & single toast, ZH<->EN desktop YT relocalization, and mobile /batch/ extension guide CTA", async () => {
+  // 1) [212-P2-1] [1 unavailable video, 2 ready images] classifies consistently as "album" (matching archive.ts isAlbumWork)
+  const partialAlbum = {
+    platform: "pinterest",
+    content_id: "part-alb-1",
+    title: "Partial Album",
+    items: [
+      { id: "v-dead", index: 1, type: "video", state: "unavailable" },
+      {
+        id: "i-1",
+        index: 2,
+        type: "image",
+        state: "ready",
+        default: { variant_id: "vi1", source_id: "s1", url: "https://i.pinimg.com/originals/a.jpg" },
+        variants: [{ id: "vi1", state: "ready", delivery: { kind: "file", sources: [{ id: "s1", url: "https://i.pinimg.com/originals/a.jpg", access: "direct" }] } }],
+      },
+      {
+        id: "i-2",
+        index: 3,
+        type: "image",
+        state: "ready",
+        default: { variant_id: "vi2", source_id: "s2", url: "https://i.pinimg.com/originals/b.jpg" },
+        variants: [{ id: "vi2", state: "ready", delivery: { kind: "file", sources: [{ id: "s2", url: "https://i.pinimg.com/originals/b.jpg", access: "direct" }] } }],
+      },
+    ],
+  };
+  const partAnalysis = analyzeBatchMedia(partialAlbum, {
+    extensionConnected: true,
+    extensionCapabilities: ["direct_download"],
+  });
+  assert.equal(partAnalysis.primaryKind, "album");
+  assert.equal(partAnalysis.readyItemCount, 2);
+  assert.equal(partAnalysis.unavailableItemCount, 1);
+
+  // Single unified toast (notifiedByArchive=true, includes unavailable count) + in-flight reason not counted as unsupported
+  const toasts = [];
+  let nextReject = null;
+  const actions = createPublicDownloadActions({
+    videoStore: { resultData: null, resultVersion: 1, downloads: [] },
+    selection: { list: ref([]), visibleList: ref([]), currentVideo: ref(null), getBatchVideos: () => [], selectionFor: () => null },
+    apiContext: { apiOrigin: "https://snap.dokitool.com" },
+    getLocale: () => "en",
+    showToast: (msg, type) => toasts.push({ msg, type }),
+    snapshotItem: (item, choice) => ({ item, choice, version: 1, title: "x", platform: "pinterest", selectionKey: item.id }),
+    snapshotFromMedia: (media, item, choice, ver) => ({ item, choice, version: ver, title: media.title, platform: media.platform, selectionKey: item.id, isExternal: true }),
+    isExtensionConnected: async () => true,
+    consumeLastEnqueueRejectReason: () => {
+      const r = nextReject;
+      nextReject = null;
+      return r;
+    },
+    enqueueItem: async (snap) => {
+      if (snap.item.id === "i-2") {
+        nextReject = "in_flight";
+        return false;
+      }
+      return true;
+    },
+    archiveItems: async () => {},
+  });
+  let albOutcome = null;
+  await actions.downloadExternalMedia(partialAlbum, {
+    preferExtensionDirect: true,
+    onOutcome: (o) => {
+      albOutcome = o;
+    },
+  });
+  assert.equal(toasts.length, 1, "must emit exactly 1 unified toast");
+  assert.match(toasts[0].msg, /1 unavailable item/);
+  assert.equal(albOutcome.notifiedByArchive, true);
+  assert.equal(albOutcome.skippedInFlightCount, 1);
+  assert.equal(albOutcome.skippedUnsupportedCount, 0);
+
+  // 2) [212-P2-2] Desktop YouTube missing extension error relocalizes cleanly ZH <-> EN + non-localized EN error switches back to ZH
+  const locale = ref("zh-CN");
+  let clock = 1000;
+  const desktopBatch = useBatchParser({
+    locale,
+    extensionState: ref({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+    pacer: createRateLimitPacer({ interItemGapMs: 0, now: () => clock, sleep: async (ms) => { clock += ms; } }),
+    now: () => clock,
+    pingExtension: async () => ({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+    fetchParse: async () => {
+      const err = Object.assign(new Error("Upstream blocked"), { code: "UPSTREAM_BLOCKED", status: 403 });
+      throw err;
+    },
+  });
+  desktopBatch.startBatch("https://youtu.be/dQw4w9WgXcQ\nhttps://www.douyin.com/video/7400000000000000001");
+  for (let i = 0; i < 60 && desktopBatch.isRunning.value; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const ytItem = desktopBatch.items.value.find((it) => it.platform === "youtube");
+  const dyItem = desktopBatch.items.value.find((it) => it.platform === "douyin");
+  assert.ok(ytItem && dyItem);
+  assert.equal(ytItem.errorCode, "HELPER_REQUIRED");
+  assert.equal(CJK_RE.test(ytItem.errorMessage), true);
+  // Switch zh-CN -> en: desktop YouTube error switches cleanly to English (0 CJK)
+  locale.value = "en";
+  await nextTick();
+  assert.equal(CJK_RE.test(ytItem.errorMessage), false, `expected EN after toggle, got: ${ytItem.errorMessage}`);
+  // Switch en -> zh-CN: non-localized EN API error switches back to Chinese cleanly!
+  locale.value = "zh-CN";
+  await nextTick();
+  assert.equal(CJK_RE.test(dyItem.errorMessage), true, `expected ZH after toggle back, got: ${dyItem.errorMessage}`);
+
+  // 3) [212-P2-4] Mobile BatchParsePage renders Desktop Chrome Extension Guide button for mobile YouTube & TikTok!
+  const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Mobile/15E148 Safari/604.1", maxTouchPoints: 5 },
+  });
+  try {
+    const mobileBatch = useBatchParser({
+      locale: ref("en"),
+      extensionState: ref({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+      pacer: createRateLimitPacer({ interItemGapMs: 0, now: () => clock, sleep: async (ms) => { clock += ms; } }),
+      now: () => clock,
+      pingExtension: async () => ({ connected: false, version: "", extensionId: "", capabilities: [], useSaveFilePicker: false }),
+      fetchParse: async () => {
+        const err = Object.assign(new Error("Upstream blocked"), { code: "UPSTREAM_BLOCKED", status: 403 });
+        throw err;
+      },
+    });
+    mobileBatch.startBatch("https://youtu.be/dQw4w9WgXcQ\nhttps://www.tiktok.com/@demo/video/7400000000000000001");
+    for (let i = 0; i < 60 && mobileBatch.isRunning.value; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    for (const it of mobileBatch.items.value) {
+      assert.equal(it.desktopExtensionGuide, true, `mobile ${it.platform} item must set desktopExtensionGuide=true`);
+    }
+  } finally {
+    if (origNav) Object.defineProperty(globalThis, "navigator", origNav);
+    else delete globalThis.navigator;
+  }
 });

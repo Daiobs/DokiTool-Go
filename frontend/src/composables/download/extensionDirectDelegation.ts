@@ -90,6 +90,7 @@ export interface ExtensionDirectDelegationDeps {
       "retryId" | "controller" | "onBridgeUnavailable"
     >;
   }) => Promise<{ delegated: boolean; accepted: boolean }>;
+  onEnqueueReject?: (reason: "in_flight" | "extension_unavailable") => void;
 }
 
 export type DelegationOutcome =
@@ -119,6 +120,7 @@ export function createExtensionDirectDelegation(
     pingExtensionForDownload,
     runExtensionBridgeDownload,
     tryDelegateOptionalExtensionBridge,
+    onEnqueueReject,
   } = deps;
 
   async function tryDelegateSwFallbackExtensionDirect(params: {
@@ -350,6 +352,9 @@ export function createExtensionDirectDelegation(
       options,
     } = params;
     const delivery = target.variant.delivery;
+    const mustBlockUnmergedSplit = Boolean(
+      snapshot.isExternal || options?.requireSplitMux || options?.extensionOnly,
+    );
     if (
       options?.separateOnly ||
       snapshot.isAttachment ||
@@ -358,7 +363,7 @@ export function createExtensionDirectDelegation(
       target.kind !== "file" ||
       delivery.kind !== "file" ||
       target.variant.metadata?.has_audio !== false ||
-      !hasExternalExtensionRuntime()
+      (!mustBlockUnmergedSplit && !hasExternalExtensionRuntime())
     ) {
       return { handled: false };
     }
@@ -384,6 +389,23 @@ export function createExtensionDirectDelegation(
       return { handled: false };
     }
 
+    const cleanupBlockedSplitTask = () => {
+      if (ownsTask(id, controller)) {
+        videoStore.removeDownload(id);
+        videoRetries.delete(id);
+        fileTaskSelections.delete(id);
+        sourceContexts.delete(id);
+      }
+      onEnqueueReject?.("extension_unavailable");
+      return { handled: true as const, accepted: false };
+    };
+
+    if (!hasExternalExtensionRuntime()) {
+      return mustBlockUnmergedSplit
+        ? cleanupBlockedSplitTask()
+        : { handled: false };
+    }
+
     const bridge = await loadExtensionBridge();
     checkAbort(controller.signal);
     if (!ownsTask(id, controller)) return { handled: true, accepted: false };
@@ -395,7 +417,9 @@ export function createExtensionDirectDelegation(
       !Array.isArray(extState.capabilities) ||
       !extState.capabilities.includes("dash_mux")
     ) {
-      return { handled: false };
+      return mustBlockUnmergedSplit
+        ? cleanupBlockedSplitTask()
+        : { handled: false };
     }
 
     const preparedSplit = preparedSnapshot(snapshot, item, target);

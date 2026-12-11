@@ -210,6 +210,18 @@ export function useMediaDownload({
     getLocale,
   });
 
+  let lastEnqueueRejectReason: "in_flight" | "extension_unavailable" | null = null;
+  const recordEnqueueReject = (
+    reason: "in_flight" | "extension_unavailable",
+  ) => {
+    lastEnqueueRejectReason = reason;
+  };
+  const consumeLastEnqueueRejectReason = () => {
+    const r = lastEnqueueRejectReason;
+    lastEnqueueRejectReason = null;
+    return r;
+  };
+
   const { archiveItems, downloadSegments } = createArchiveController({
     videoStore,
     showToast,
@@ -248,6 +260,7 @@ export function useMediaDownload({
     videoRetries,
     enqueueItem,
     downloadFile,
+    onEnqueueReject: recordEnqueueReject,
   });
 
   const extDelegation = createExtensionDirectDelegation({
@@ -270,6 +283,7 @@ export function useMediaDownload({
     pingExtensionForDownload,
     runExtensionBridgeDownload,
     tryDelegateOptionalExtensionBridge,
+    onEnqueueReject: recordEnqueueReject,
   });
 
   const ytController = createYouTubeDownloadController({
@@ -615,6 +629,7 @@ export function useMediaDownload({
     refresh = false,
     options?: EnqueueItemOptions,
   ): Promise<boolean> {
+    lastEnqueueRejectReason = null;
     const ytSplitTask = ytController.tryHandleYouTubeSplitEnqueue({
       snapshot,
       retryId,
@@ -636,6 +651,7 @@ export function useMediaDownload({
 
     const selected = fileSelectionKey(snapshot);
     if (selectionInFlight(selected, retryId)) {
+      recordEnqueueReject("in_flight");
       selectionBusyNotice();
       return Promise.resolve(false);
     }
@@ -930,6 +946,14 @@ export function useMediaDownload({
         return true;
       } catch (error) {
         if (!ownsTask(id, controller)) return false;
+        if (options?.extensionOnly) {
+          videoStore.removeDownload(id);
+          archiveRetries.delete(id);
+          videoRetries.delete(id);
+          fileTaskSelections.delete(id);
+          sourceContexts.delete(id);
+          return false;
+        }
         const cancelled =
           controller.signal.aborted ||
           (error instanceof Error && error.name === "AbortError");
@@ -979,6 +1003,7 @@ export function useMediaDownload({
       }
     },
     onRequireExtension,
+    consumeLastEnqueueRejectReason,
     enqueueItem,
     archiveItems,
   });

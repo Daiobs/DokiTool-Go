@@ -238,6 +238,7 @@ export interface HelperParseErrorMeta {
   code?: string;
   retryable?: boolean;
   localized?: { zh: string; en: string };
+  desktopExtensionGuide?: boolean;
 }
 
 export async function runYouTubeHelperParse(ctx: {
@@ -467,6 +468,7 @@ export async function runYouTubeHelperParse(ctx: {
       code: "HELPER_REQUIRED",
       retryable: false,
       localized,
+      desktopExtensionGuide: true,
     });
     return;
   }
@@ -768,6 +770,7 @@ export async function runTikTokHelperParse(ctx: {
         code: "UPSTREAM_BLOCKED",
         retryable: false,
         localized,
+        desktopExtensionGuide: true,
       });
       return;
     }
@@ -782,6 +785,7 @@ export async function runTikTokHelperParse(ctx: {
         code: "UPSTREAM_BLOCKED",
         retryable: false,
         localized,
+        desktopExtensionGuide: true,
       });
       return;
     }

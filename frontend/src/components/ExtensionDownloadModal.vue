@@ -141,7 +141,7 @@ const copy = computed(() => {
       updateSummary: "Privacy, download behavior & legacy upgrade notes",
       updateLabel: "Privacy & Updates:",
       updateNote:
-        "Zero cookies, zero page script injection, zero <all_urls>. Direct files hand off to Chrome's native downloader with all 11 scoped DNR rules (1001–1011, initiator-locked, cookie-stripped). If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
+        "Zero cookies, zero page script injection, zero <all_urls>. Direct files hand off to Chrome's native downloader, while all 11 scoped DNR rules (1001–1011, initiator-locked, cookie-stripped) apply exclusively to extension-initiated media downloads and zero-cookie parse requests. If you previously installed an early random-ID test build, remove the old card in chrome://extensions once before dragging the new folder; future updates only require overwriting and refreshing.",
       upToDateNotice: isAheadOfHosted.value
         ? `Connected extension v${currentVersion} is newer than the currently hosted package v${latestVer} — no downgrade or reinstall needed.`
         : `Connected extension v${currentVersion || latestVer} is already up to date — no reinstall needed.`,
@@ -185,7 +185,7 @@ const copy = computed(() => {
     updateSummary: "隐私边界、下载器与旧版升级说明",
     updateLabel: "隐私与更新：",
     updateNote:
-      "零 Cookie、零网页脚本注入、零 <all_urls>；直链大文件交由浏览器原生下载器承接（全部 11 条 DNR 规则 1001–1011 仅限扩展自身发起并主动移除 Cookie）。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
+      "零 Cookie、零网页脚本注入、零 <all_urls>；直链大文件交由浏览器原生下载器承接，全部 11 条 DNR 规则（1001–1011，仅限扩展自身发起并主动剥离 Cookie）仅作用于扩展发起的防盗链媒体下载与零 Cookie 解析请求。如之前安装过早期随机 ID 测试版，请先在 chrome://extensions 移除旧卡片再拖入一次；此后均可直接覆盖刷新升级。",
     upToDateNotice: isAheadOfHosted.value
       ? `当前已连接的扩展 v${currentVersion} 高于站点当前托管版本 v${latestVer}，无需降级或重新安装。`
       : `当前已连接的扩展 v${currentVersion || latestVer} 已是最新版本，无需重复安装。`,

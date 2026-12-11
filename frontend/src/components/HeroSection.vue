@@ -227,15 +227,34 @@ const errorGuidance = computed(() => {
   })
   if (
     props.isMobile &&
-    (normalizedCode === 'UPSTREAM_BLOCKED' ||
-      props.extensionAction === 'install' ||
-      props.extensionAction === 'upgrade')
+    (props.extensionAction === 'install' || props.extensionAction === 'upgrade')
   ) {
     return {
       ...base,
       hint: isEnLocale
-        ? 'Direct server access is currently restricted and cooperative parsing requires desktop Chrome/Edge with the DokiTool extension. Open this link on a computer or try again later.'
-        : '当前服务端访问受限，协同解析需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展；建议在电脑上打开或稍后重试。',
+        ? 'Direct server access is currently restricted and cooperative parsing requires desktop Chrome/Edge with the DokiTool extension. Open this link on a computer or open the original post.'
+        : '当前服务端访问受限，协同解析需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展；建议在电脑上打开或直接打开原作品。',
+    }
+  }
+  // On mobile without an extensionAction, strictly preserve DRM, fb.watch,
+  // region-restricted, and zero-cookie login/age guidance verbatim; only adapt
+  // the generic retryable UPSTREAM_BLOCKED hint that mentions Chrome MV3 extension.
+  if (props.isMobile && normalizedCode === 'UPSTREAM_BLOCKED') {
+    const mentionsExtension = /Chrome MV3 extension|官方 Chrome 扩展/i.test(base.hint || '')
+    if (mentionsExtension) {
+      const isCooperativeUrl = /(?:tiktok\.com|youtube\.com|youtu\.be)/i.test(
+        `${props.inputUrl || ''} ${props.parseError || ''}`,
+      )
+      return {
+        ...base,
+        hint: isCooperativeUrl
+          ? isEnLocale
+            ? 'Direct server access is currently restricted and cooperative parsing requires desktop Chrome/Edge with the DokiTool extension. Open this link on a computer or try again later.'
+            : '当前服务端访问受限，协同解析需在桌面端 Chrome/Edge 使用 DokiTool 官方扩展；建议在电脑上打开或稍后重试。'
+          : isEnLocale
+            ? 'The platform restricted this anonymous server request. Try retrying shortly or open the original post.'
+            : '上游平台限制了当前无 Cookie 解析请求；可稍后重试或直接打开原作品。',
+      }
     }
   }
   return base

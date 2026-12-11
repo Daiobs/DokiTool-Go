@@ -570,6 +570,29 @@ const batchZipDecision = computed(() => {
     apiContext: context,
   });
 });
+function formatResultWebZipBlockedHint(reason, surface) {
+  if (!reason) return "";
+  if (effectiveIsMobile.value && surface === "ui") {
+    const en = props.locale === "en";
+    if (reason === "cors_or_referer_blocked") {
+      return en
+        ? "Web ZIP is unavailable due to CDN CORS/Referer restrictions — save items individually or use desktop Chrome/Edge with the DokiTool extension."
+        : "受源站 CORS/防盗链限制无法网页打包 ZIP；手机端请逐项保存，或在桌面端 Chrome/Edge 使用 DokiTool 扩展批量下载。";
+    }
+    if (reason === "size_limit_exceeded") {
+      return en
+        ? "Selected items exceed the 500 MB Web ZIP limit — save items in smaller batches or use desktop Chrome/Edge with the DokiTool extension."
+        : "所选条目超过 500 MB 网页 ZIP 上限；手机端请分批保存，或在桌面端 Chrome/Edge 使用 DokiTool 扩展批量下载。";
+    }
+    if (reason === "requires_mux") {
+      return en
+        ? "Includes split audio/video streams — lossless muxing requires desktop Chrome/Edge with the DokiTool extension."
+        : "包含音视频分离流，本地无损合流需在桌面端 Chrome/Edge 使用 DokiTool 扩展。";
+    }
+  }
+  return formatWebZipBlockedMessage(reason, props.locale, surface);
+}
+
 const batchZipAvailable = computed(() => batchZipDecision.value.eligible);
 const batchZipBlockedHint = computed(() => {
   if (
@@ -579,11 +602,7 @@ const batchZipBlockedHint = computed(() => {
   ) {
     return "";
   }
-  return formatWebZipBlockedMessage(
-    batchZipDecision.value.reason,
-    props.locale,
-    "ui",
-  );
+  return formatResultWebZipBlockedHint(batchZipDecision.value.reason, "ui");
 });
 
 const galleryZipDecision = computed(() => {
@@ -622,9 +641,8 @@ const galleryBatchHint = computed(() => {
     });
   }
   if (galleryZipDecision.value.eligible) return "";
-  return formatWebZipBlockedMessage(
+  return formatResultWebZipBlockedHint(
     galleryZipDecision.value.reason,
-    props.locale,
     isExtensionConnected.value ? "ext_handoff" : "ui",
   );
 });
@@ -651,9 +669,8 @@ const liveZipDecision = computed(() => {
 });
 const liveBatchHint = computed(() => {
   if (!liveItems.value.length || liveZipDecision.value.eligible) return "";
-  return formatWebZipBlockedMessage(
+  return formatResultWebZipBlockedHint(
     liveZipDecision.value.reason,
-    props.locale,
     isExtensionConnected.value ? "ext_handoff" : "ui",
   );
 });
@@ -675,13 +692,19 @@ const activeExecutionPlan = computed(() => {
     extensionVersion: extensionBridgeState.value.version,
     extensionCapabilities: extensionBridgeState.value.capabilities,
   };
-  if (
+  const plannedMuxVariant =
     activeVariant.value &&
     readyVariant(activeVariant.value) &&
     activeVariant.value.delivery.kind === "mux"
-  ) {
+      ? activeVariant.value
+      : !activeVariant.value && readyItem(currentItem.value)
+        ? currentItem.value.variants.find(
+            (v) => readyVariant(v) && v.delivery.kind === "mux",
+          ) ?? null
+        : null;
+  if (plannedMuxVariant) {
     const whitelistedForExtension =
-      resolveWhitelistedExtensionMuxSpec(activeVariant.value, context) !== null;
+      resolveWhitelistedExtensionMuxSpec(plannedMuxVariant, context) !== null;
     return {
       plan: resolveExecutionPlan(
         {
@@ -1849,11 +1872,19 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
     </div>
 
     <div
-      v-if="!isExtensionConnected && extInstallMuxSummary"
+      v-if="(!isExtensionConnected || !canExtensionDashMux) && extInstallMuxSummary"
       class="rs-ext-hint"
       data-testid="extension-install-hint"
     >
-      <span class="rs-ext-hint-text">{{ extInstallHintText }}</span>
+      <span class="rs-ext-hint-text">
+        {{
+          isExtensionConnected && !canExtensionDashMux
+            ? locale === "en"
+              ? "Your connected DokiTool extension version does not support local lossless muxing — upgrade to the latest version to unlock HD streams."
+              : "当前已连接的 DokiTool 扩展版本暂不支持本地无损合流，请升级至最新版以解锁高画质视频。"
+            : extInstallHintText
+        }}
+      </span>
       <button
         type="button"
         class="rs-ext-hint-link"
@@ -1865,7 +1896,11 @@ const onBaselineChange = ({ cardHeight, columnHeight }) => {
             ? locale === "en"
               ? "Desktop Chrome Extension Guide"
               : "查看桌面端扩展指南"
-            : t(locale, "extInstallHintCta")
+            : isExtensionConnected && !canExtensionDashMux
+              ? locale === "en"
+                ? "Upgrade Chrome Extension"
+                : "升级 Chrome 官方扩展"
+              : t(locale, "extInstallHintCta")
         }}
       </button>
     </div>
