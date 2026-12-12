@@ -169,16 +169,53 @@ CURL_BIN="${DOKITOOL_CURL_BIN:-curl}"
 PYTHON_BIN="${DOKITOOL_PYTHON_BIN:-python3}"
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dokitool-deploy-stage.XXXXXXXX")"
+# Keep the release lock through recovery. No signal may re-enter recovery.
+SWITCH_ARMED=0
+SWITCH_TMP=""
+INSTALL_DIR=""
 cleanup_stage() {
+  local status=$? keep=0 recovery_output
+  trap - EXIT
+  trap '' INT TERM HUP PIPE
+  set +e
+  if [ "$SWITCH_ARMED" = 1 ]; then
+    [ "$status" -ne 0 ] || status=1
+    # Give recovery and its child commands a live reader even if the caller
+    # disconnected. Deliver diagnostics only after the state checks finish.
+    if recovery_output="$(restore_previous_release 2>&1)"; then
+      printf '%s\n' "$recovery_output"
+    else
+      keep=1
+      switch_error "$recovery_output"
+      report_recovery_state
+      switch_error "Error: recovery had partial failures; manual inspection required. Recovery material: $STAGE_DIR. Retaining $RELEASE_TARGET_DIR."
+    fi
+  fi
+  if [ -n "${SWITCH_TMP:-}" ]; then
+    rm -f "$SWITCH_TMP" "${DROPIN_FILE}.tmp.$$" "${DROPIN_FILE}.restore.$$"
+  fi
+  if [ -n "$INSTALL_DIR" ] && [ -d "$INSTALL_DIR" ]; then
+    rm -rf "$INSTALL_DIR"
+  fi
+  if [ "$keep" = 0 ]; then
+    rm -rf "$STAGE_DIR"
+  fi
   flock -u 9 2>/dev/null || true
-  rm -rf "$STAGE_DIR"
+  exit "$status"
 }
 trap cleanup_stage EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Keep failed writes out of the parent's stdio buffers. Older Bash can
+# otherwise flush them into the next command substitution (e.g. MainPID).
+switch_error() {
+  (printf '%s\n' "$*" >&2) || :
+}
+
 log() {
-  printf '[deploy %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+  (printf '[deploy %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*") || :
 }
 
 sha256_file() {
@@ -190,35 +227,67 @@ sha256_file() {
 }
 
 atomic_symlink() {
-  local target="$1"
-  local link_path="$2"
-  local tmp_link="${link_path}.tmp.$$"
-  ln -sfn "$target" "$tmp_link"
-  "$PYTHON_BIN" -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_link" "$link_path"
+  ln -sfn "$1" "$SWITCH_TMP" || return $?
+  "$PYTHON_BIN" -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$SWITCH_TMP" "$FRONTEND_SYMLINK"
 }
 
+# Static chunks only. Publish a complete copy without replacing an existing
+# file or following a symlink, even when copying back into the live release.
 merge_missing_files() {
-  local src_dir="$1"
-  local dst_dir="$2"
-  [ -d "$src_dir" ] || return 0
-  mkdir -p "$dst_dir"
-  "$PYTHON_BIN" - "$src_dir" "$dst_dir" <<'PY'
+  "$PYTHON_BIN" - "$1" "$2" <<'PY'
+import filecmp
+import os
+from pathlib import Path
 import shutil
 import sys
-from pathlib import Path
+import tempfile
 
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
-for item in src.rglob("*"):
-    if not item.is_file():
-        continue
-    rel = item.relative_to(src)
-    target = dst / rel
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, target)
+src, dst = map(Path, sys.argv[1:])
+
+def check_dir(path):
+    if path.is_symlink() or not path.is_dir():
+        raise SystemExit("Unsafe frontend asset directory")
+
+def fail(error):
+    raise error
+
+try:
+    src.lstat()
+except FileNotFoundError:
+    sys.exit(0)
+check_dir(src.parent)
+check_dir(src)
+check_dir(dst.parent)
+for folder, dirs, files in os.walk(src, onerror=fail):
+    base = Path(folder)
+    for name in dirs:
+        check_dir(base / name)
+    target_dir = dst / base.relative_to(src)
+    target_dir.mkdir(exist_ok=True)
+    check_dir(target_dir)
+    for name in files:
+        item = base / name
+        target = target_dir / name
+        if item.is_symlink() or not item.is_file() or target.is_symlink():
+            raise SystemExit("Unsafe frontend asset file")
+        if target.is_file():
+            continue
+        if name.endswith((".gz", ".br")):
+            plain = target.with_suffix("")
+            original = item.with_suffix("")
+            if plain.is_symlink() or original.is_symlink():
+                raise SystemExit("Unsafe frontend asset sidecar")
+            if plain.exists() and (not original.is_file() or not filecmp.cmp(plain, original, shallow=False)):
+                continue
+        with tempfile.NamedTemporaryFile(dir=target_dir) as tmp:
+            with item.open("rb") as handle:
+                shutil.copyfileobj(handle, tmp)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.link(tmp.name, target)
 PY
 }
+
 
 # ---------------------------------------------------------------------------
 # Phase 0: Load & Validate /etc/dokitool/release.conf, Drop-in Order, and Active Service State
@@ -766,9 +835,14 @@ BACKEND_BIN_DIR="${RELEASE_TARGET_DIR}/bin"
 BACKEND_BIN_PATH="${BACKEND_BIN_DIR}/${BINARY_NAME}"
 FRONTEND_TARGET_DIR="${RELEASE_TARGET_DIR}/frontend/dist"
 
+PREV_FRONTEND_LINK=""
 PREV_FRONTEND_TARGET=""
 if [ -L "$FRONTEND_SYMLINK" ]; then
-  PREV_FRONTEND_TARGET="$(readlink "$FRONTEND_SYMLINK")"
+  PREV_FRONTEND_LINK="$(readlink "$FRONTEND_SYMLINK")"
+  PREV_FRONTEND_TARGET="$(cd -P -- "$FRONTEND_SYMLINK" && pwd -P)"
+elif [ -e "$FRONTEND_SYMLINK" ]; then
+  echo "Error: refusing to replace a non-symlink frontend entry." >&2
+  exit 1
 fi
 
 if [ "$ACTIVE_EXEC_PATH" = "$BACKEND_BIN_PATH" ] || \
@@ -1273,13 +1347,6 @@ fi
 # ---------------------------------------------------------------------------
 mkdir -p "$RELEASES_ROOT" "$SYSTEMD_DROPIN_DIR" "$(dirname "$FRONTEND_SYMLINK")"
 
-HAD_PREV_DROPIN=0
-PREV_DROPIN_BACKUP="${STAGE_DIR}/prev-dropin.conf"
-if [ -f "$DROPIN_FILE" ]; then
-  HAD_PREV_DROPIN=1
-  cp -p "$DROPIN_FILE" "$PREV_DROPIN_BACKUP"
-fi
-
 PREV_ASSET_SAMPLE=""
 if [ -n "$PREV_FRONTEND_TARGET" ] && [ -d "${PREV_FRONTEND_TARGET}/assets" ]; then
   PREV_ASSET_SAMPLE="$(
@@ -1301,69 +1368,290 @@ PY
   )"
 fi
 
+# ExecStart describes systemd's loaded configuration. Only MainPID's live
+# executable tells us which release is actually serving requests.
+service_property() {
+  "$SYSTEMCTL_BIN" show -p "$1" "$SERVICE_NAME" --value
+}
+
+running_binary_is() {
+  local pid exe
+  "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME" || return 1
+  pid="$(service_property MainPID)" || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  exe="$(readlink "/proc/$pid/exe")" || return 1
+  [ "$exe" -ef "$1" ] && [ "$(service_property MainPID)" = "$pid" ]
+}
+
+wait_for_binary() {
+  local attempt
+  for attempt in {1..10}; do
+    running_binary_is "$1" && return 0
+    sleep "$SMOKE_POLL_SLEEP"
+  done
+  return 1
+}
+
+service_stopped() {
+  local state
+  state="$(service_property ActiveState)" || return 1
+  case "$state" in
+    inactive|failed) [ "$(service_property MainPID)" = 0 ] ;;
+    *) return 1 ;;
+  esac
+}
+
 stop_and_drain_service() {
-  if "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
-    local old_pid
-    old_pid="$("$SYSTEMCTL_BIN" show "$SERVICE_NAME" -p MainPID --value 2>/dev/null || echo 0)"
-    if command -v timeout >/dev/null 2>&1; then
-      timeout "$STOP_TIMEOUT_SEC" "$SYSTEMCTL_BIN" stop "$SERVICE_NAME"
-    else
-      "$SYSTEMCTL_BIN" stop "$SERVICE_NAME"
+  local old_pid waited=0
+  service_stopped && return 0
+  old_pid="$(service_property MainPID)" || return 1
+  [[ "$old_pid" =~ ^[0-9]+$ ]] || return 1
+  # This function runs in conditions, where Bash disables errexit.
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$STOP_TIMEOUT_SEC" "$SYSTEMCTL_BIN" stop "$SERVICE_NAME" || return $?
+  else
+    "$SYSTEMCTL_BIN" stop "$SERVICE_NAME" || return $?
+  fi
+  while [ "$old_pid" -gt 0 ] && kill -0 "$old_pid" 2>/dev/null; do
+    if [ "$waited" -ge "$STOP_TIMEOUT_SEC" ]; then
+      switch_error "Error: old process did not exit within ${STOP_TIMEOUT_SEC}s"
+      return 1
     fi
-    local waited=0
-    while [ "$old_pid" -gt 0 ] 2>/dev/null && kill -0 "$old_pid" 2>/dev/null; do
-      if [ "$waited" -ge "$STOP_TIMEOUT_SEC" ]; then
-        echo "Error: old process PID ${old_pid} did not exit within ${STOP_TIMEOUT_SEC}s" >&2
-        return 1
-      fi
-      sleep 1
-      waited=$((waited + 1))
-    done
+    sleep 1
+    waited=$((waited + 1))
+  done
+  service_stopped
+}
+
+configured_start_is() {
+  local post_exec
+  post_exec="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME")" || return 1
+  POST_EXEC_ENV="$post_exec" WANT_BIN_ENV="$1" WANT_ARGS_ENV="$EFFECTIVE_EXEC_ARGS" "$PYTHON_BIN" - <<'PY'
+import os
+import re
+import sys
+
+raw = os.environ["POST_EXEC_ENV"].strip()
+match = re.search(r"argv\[\]=([^\s;]+)(?:\s+([^;]*?))?\s*;", raw)
+if match:
+    binary, args = match.group(1), (match.group(2) or "").strip()
+else:
+    parts = (raw[len("ExecStart="):] if raw.startswith("ExecStart=") else raw).split(None, 1)
+    binary, args = (parts + ["", ""])[:2]
+if binary != os.environ["WANT_BIN_ENV"] or args.strip() != os.environ["WANT_ARGS_ENV"]:
+    sys.exit("ExecStart mismatch: binary or inherited arguments differ")
+PY
+}
+
+check_local_listener() {
+  local body attempt
+  for attempt in $(seq 1 25); do
+    if body="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)" && [ -n "$body" ]; then
+      LOCAL_RESP_ENV="$body" "$PYTHON_BIN" - <<'PY'
+import json, os, sys
+if json.loads(os.environ["LOCAL_RESP_ENV"]).get("code") not in ("OK", "SERVICE_NOT_CONFIGURED"):
+    sys.exit("Unexpected local API listener response")
+PY
+      return $?
+    fi
+    sleep "$SMOKE_POLL_SLEEP"
+  done
+  switch_error "Error: local API listener did not respond"
+  return 1
+}
+
+previous_link_matches() {
+  if [ -z "$PREV_FRONTEND_LINK" ]; then
+    [ ! -L "$FRONTEND_SYMLINK" ] && [ ! -e "$FRONTEND_SYMLINK" ]
+  else
+    [ "$(readlink "$FRONTEND_SYMLINK")" = "$PREV_FRONTEND_LINK" ] && [ "$FRONTEND_SYMLINK" -ef "$PREV_FRONTEND_TARGET" ]
   fi
 }
 
-rollback_to_previous() {
-  log "Rolling back ${DROPIN_FILENAME} and FRONTEND_SYMLINK to pre-deploy state..."
-  if [ "$HAD_PREV_DROPIN" -eq 1 ]; then
-    cp -p "$PREV_DROPIN_BACKUP" "$DROPIN_FILE"
+capture_previous_release() {
+  PREV_DROPIN_BACKUP="${STAGE_DIR}/prev-dropin.conf"
+  if [ -L "$DROPIN_FILE" ] || { [ -e "$DROPIN_FILE" ] && [ ! -f "$DROPIN_FILE" ]; }; then
+    echo "Error: expected a regular release drop-in or no file." >&2
+    exit 1
+  fi
+  HAD_PREV_DROPIN=0
+  if [ -f "$DROPIN_FILE" ]; then
+    cp -p "$DROPIN_FILE" "$PREV_DROPIN_BACKUP"
+    HAD_PREV_DROPIN=1
+  fi
+  if running_binary_is "$ACTIVE_EXEC_PATH"; then
+    WAS_ACTIVE=1
+  elif service_stopped; then
+    WAS_ACTIVE=0
   else
-    rm -f "$DROPIN_FILE"
+    echo "Error: cannot verify pre-switch service state and executable." >&2
+    exit 1
   fi
-  if [ -n "$PREV_FRONTEND_TARGET" ]; then
-    atomic_symlink "$PREV_FRONTEND_TARGET" "$FRONTEND_SYMLINK"
+  previous_link_matches || { echo "Error: frontend changed before switch." >&2; exit 1; }
+  printf 'active=%s\ndropin=%s\nbinary=%s\nfrontend=%s\n' "$WAS_ACTIVE" "$HAD_PREV_DROPIN" \
+    "$ACTIVE_EXEC_PATH" "$PREV_FRONTEND_LINK" > "$STAGE_DIR/previous-state"
+  # A managed pair must agree. Legacy installations and first installs
+  # need not have a release directory or even a frontend link yet.
+  local path release="${ACTIVE_EXEC_PATH%/bin/*}"
+  if [ -n "$PREV_FRONTEND_LINK" ] && is_valid_sha "${release##*/}" &&
+     [ "${release%/*}" -ef "$RELEASES_ROOT" ] && ! [ "$PREV_FRONTEND_TARGET" -ef "$release/frontend/dist" ]; then
+    echo "Error: pre-switch backend and frontend releases disagree." >&2
+    exit 1
   fi
-  "$SYSTEMCTL_BIN" daemon-reload || true
-  stop_and_drain_service || true
-  "$SYSTEMCTL_BIN" reset-failed "$SERVICE_NAME" || true
-  "$SYSTEMCTL_BIN" start "$SERVICE_NAME" || true
-  rm -rf "$RELEASE_TARGET_DIR"
+  for path in "${FRONTEND_SYMLINK}.tmp.$$" "${DROPIN_FILE}.tmp.$$" "${DROPIN_FILE}.restore.$$"; do
+    if [ -L "$path" ] || [ -e "$path" ]; then
+      echo "Error: switch scratch path already exists." >&2
+      exit 1
+    fi
+  done
+  SWITCH_TMP="${FRONTEND_SYMLINK}.tmp.$$"
+}
+
+previous_dropin_matches() {
+  [ ! -L "$DROPIN_FILE" ] || return 1
+  if [ "$HAD_PREV_DROPIN" = 1 ]; then
+    cmp -s "$PREV_DROPIN_BACKUP" "$DROPIN_FILE"
+  else
+    [ ! -e "$DROPIN_FILE" ]
+  fi
+}
+
+restore_dropin() {
+  if [ "$HAD_PREV_DROPIN" = 1 ]; then
+    cp -p "$PREV_DROPIN_BACKUP" "${DROPIN_FILE}.restore.$$" || return 1
+    mv -f "${DROPIN_FILE}.restore.$$" "$DROPIN_FILE" || return 1
+  else
+    rm -f "$DROPIN_FILE" || return 1
+  fi
+  previous_dropin_matches
+}
+
+restore_frontend() {
+  local merge_failed=0
+  previous_link_matches && return 0
+  # Also check the real link if os.replace succeeded but the process was
+  # interrupted before reporting success. Never unlink an unrelated entry.
+  [ "$(readlink "$FRONTEND_SYMLINK")" = "$FRONTEND_TARGET_DIR" ] || return 1
+  if [ -n "$PREV_FRONTEND_LINK" ]; then
+    # A failed backfill must not prevent a safe link restoration. Report
+    # degraded lazy loading and retain both releases for repair.
+    if ! merge_missing_files "$FRONTEND_TARGET_DIR/assets" "$PREV_FRONTEND_TARGET/assets"; then
+      echo "Error: failed to preserve frontend assets." >&2
+      merge_failed=1
+    fi
+    atomic_symlink "$PREV_FRONTEND_LINK" || return 1
+  else
+    rm -f "$FRONTEND_SYMLINK" || return 1
+  fi
+  previous_link_matches || return 1
+  return "$merge_failed"
+}
+
+report_recovery_state() {
+  local service=unverified frontend=unverified
+  if running_binary_is "$ACTIVE_EXEC_PATH"; then service=previous
+  elif running_binary_is "$BACKEND_BIN_PATH"; then service=target
+  elif service_stopped; then service="$(service_property ActiveState)" || service=unverified
+  fi
+  if previous_link_matches; then frontend=previous
+  elif [ "$(readlink "$FRONTEND_SYMLINK")" = "$FRONTEND_TARGET_DIR" ]; then frontend=target
+  fi
+  switch_error "Recovery observation: service=$service frontend=$frontend"
+}
+
+restore_previous_release() {
+  local issues="" stopped=0
+  log "Restoring pre-deploy release..."
+  # A failed initial stop can leave the original process running. Conversely,
+  # never rewrite the selected release underneath an unstoppable new process.
+  if [ "$WAS_ACTIVE" != 1 ] || ! running_binary_is "$ACTIVE_EXEC_PATH"; then
+    if ! stop_and_drain_service; then
+      echo "Error: recovery stop-and-drain failed; service state unverified." >&2
+      return 1
+    fi
+    stopped=1
+  fi
+  if ! restore_dropin; then
+    echo "Error: dropin-restore failed; refusing to start an unverified unit." >&2
+    return 1
+  fi
+  if ! "$SYSTEMCTL_BIN" daemon-reload || ! configured_start_is "$ACTIVE_EXEC_PATH"; then
+    echo "Error: daemon-reload or restored ExecStart verification failed." >&2
+    return 1
+  fi
+  if ! restore_frontend; then
+    if ! previous_link_matches; then
+      echo "Error: frontend-symlink-restore failed; refusing to start a mismatched service." >&2
+      return 1
+    fi
+    issues="frontend-restore"
+  fi
+  if [ "$WAS_ACTIVE" = 1 ]; then
+    if [ "$stopped" = 1 ]; then
+      "$SYSTEMCTL_BIN" reset-failed "$SERVICE_NAME" || issues="$issues reset-failed"
+      "$SYSTEMCTL_BIN" start "$SERVICE_NAME" || issues="$issues service-start"
+    fi
+    if ! wait_for_binary "$ACTIVE_EXEC_PATH" || ! check_local_listener || ! running_binary_is "$ACTIVE_EXEC_PATH"; then
+      issues="$issues service-health"
+      if [ "$stopped" = 1 ] && ! running_binary_is "$ACTIVE_EXEC_PATH"; then
+        stop_and_drain_service || issues="$issues stop-and-drain"
+      fi
+    fi
+  elif ! service_stopped; then
+    issues="$issues expected-inactive"
+  fi
+  # Recheck the final pair after restarting. A successful start alone does
+  # not establish that the previous config and frontend are still selected.
+  if ! previous_dropin_matches || ! configured_start_is "$ACTIVE_EXEC_PATH" || ! previous_link_matches; then
+    issues="$issues release-pair"
+  fi
+  if [ -n "$issues" ]; then
+    echo "Error: could not verify previous release ($issues)." >&2
+    return 1
+  fi
+  # Only this invocation's successfully installed directory is disposable.
+  if [ ! -d "$INSTALL_DIR" ]; then
+    rm -rf "$RELEASE_TARGET_DIR" || return 1
+  fi
   log "Rollback to previous release completed."
 }
+
+switch_release() {
+  "$SYSTEMCTL_BIN" daemon-reload || return $?
+  configured_start_is "$BACKEND_BIN_PATH" || return 1
+  stop_and_drain_service || return $?
+  "$SYSTEMCTL_BIN" start "$SERVICE_NAME" || return $?
+  wait_for_binary "$BACKEND_BIN_PATH" || return 1
+  atomic_symlink "$FRONTEND_TARGET_DIR"
+}
+
+verify_switched_release() {
+  [ "$(readlink "$FRONTEND_SYMLINK")" = "$FRONTEND_TARGET_DIR" ] &&
+    configured_start_is "$BACKEND_BIN_PATH" && running_binary_is "$BACKEND_BIN_PATH"
+}
+
+capture_previous_release
 
 # ---------------------------------------------------------------------------
 # Phase 5: Stage Release Under ${RELEASES_ROOT}/${TARGET_SHA}
 # ---------------------------------------------------------------------------
-mkdir -p "$BACKEND_BIN_DIR" "${RELEASE_TARGET_DIR}/frontend"
-install -m 0755 "${STAGE_DIR}/dokitool" "$BACKEND_BIN_PATH"
-install -m 0755 "${STAGE_DIR}/shanghai-resolver" "${BACKEND_BIN_DIR}/shanghai-resolver"
-install -m 0644 "${STAGE_DIR}/release-manifest.json" "${RELEASE_TARGET_DIR}/release-manifest.json"
-if [ -f "${STAGE_DIR}/release-manifest.json.sig" ]; then
-  install -m 0644 "${STAGE_DIR}/release-manifest.json.sig" "${RELEASE_TARGET_DIR}/release-manifest.json.sig"
+# Assemble privately on the destination filesystem. Failure before the
+# rename must leave the target SHA available to a subsequent attempt.
+INSTALL_DIR="$(mktemp -d "$RELEASES_ROOT/.install.XXXXXXXX")"
+mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/frontend/dist"
+install -m 0755 "$STAGE_DIR/dokitool" "$INSTALL_DIR/bin/$BINARY_NAME"
+install -m 0755 "$STAGE_DIR/shanghai-resolver" "$INSTALL_DIR/bin/shanghai-resolver"
+install -m 0644 "$STAGE_DIR/release-manifest.json" "$INSTALL_DIR/release-manifest.json"
+if [ -f "$STAGE_DIR/release-manifest.json.sig" ]; then
+  install -m 0644 "$STAGE_DIR/release-manifest.json.sig" "$INSTALL_DIR/release-manifest.json.sig"
 fi
-printf '%s\n' "$TARGET_SHA" > "${RELEASE_TARGET_DIR}/.method-b-release"
-chmod 0644 "${RELEASE_TARGET_DIR}/.method-b-release"
-
-rm -rf "${FRONTEND_TARGET_DIR}.new.$$"
-mkdir -p "${FRONTEND_TARGET_DIR}.new.$$"
-cp -a "${STAGE_DIR}/frontend-extracted/." "${FRONTEND_TARGET_DIR}.new.$$/"
-
-if [ -n "$PREV_FRONTEND_TARGET" ] && [ -d "${PREV_FRONTEND_TARGET}/assets" ]; then
-  merge_missing_files "${PREV_FRONTEND_TARGET}/assets" "${FRONTEND_TARGET_DIR}.new.$$/assets"
+printf '%s\n' "$TARGET_SHA" > "$INSTALL_DIR/.method-b-release"
+cp -a "$STAGE_DIR/frontend-extracted/." "$INSTALL_DIR/frontend/dist/"
+if [ -n "$PREV_FRONTEND_TARGET" ]; then
+  merge_missing_files "$PREV_FRONTEND_TARGET/assets" "$INSTALL_DIR/frontend/dist/assets"
 fi
-
-rm -rf "$FRONTEND_TARGET_DIR"
-mv "${FRONTEND_TARGET_DIR}.new.$$" "$FRONTEND_TARGET_DIR"
-touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR"
+chmod 0755 "$INSTALL_DIR"
+touch "$INSTALL_DIR" "$INSTALL_DIR/frontend/dist"
 
 # ---------------------------------------------------------------------------
 # Phase 6: Write ExecStart Drop-in (Preserving Inherited Flags & SIGHUP), Drain/Restart, Switch Symlink
@@ -1378,16 +1666,24 @@ touch "$RELEASE_TARGET_DIR" "$FRONTEND_TARGET_DIR"
   fi
 } > "${DROPIN_FILE}.tmp.$$"
 chmod 0644 "${DROPIN_FILE}.tmp.$$"
+# A broken diagnostic pipe must not terminate Bash before the EXIT handler.
+trap ':' PIPE
+SWITCH_ARMED=1
+"$PYTHON_BIN" - "$INSTALL_DIR" "$RELEASE_TARGET_DIR" <<'PY'
+import os, sys
+src, dest = sys.argv[1:]
+if os.path.lexists(dest):
+    sys.exit("Refusing to replace an existing release directory")
+os.rename(src, dest)
+PY
 mv -f "${DROPIN_FILE}.tmp.$$" "$DROPIN_FILE"
 
 log "Reloading systemd, draining existing requests, and starting ${SERVICE_NAME}..."
-if ! "$SYSTEMCTL_BIN" daemon-reload || ! stop_and_drain_service || ! "$SYSTEMCTL_BIN" start "$SERVICE_NAME"; then
-  echo "Error: failed to restart ${SERVICE_NAME} on ${TARGET_SHA} (${RELEASE_TAG})" >&2
-  rollback_to_previous
-  exit 1
-fi
-
-atomic_symlink "$FRONTEND_TARGET_DIR" "$FRONTEND_SYMLINK"
+switch_release || {
+  status=$?
+  switch_error "Error: failed to switch service or frontend; triggering automatic rollback."
+  exit "$status"
+}
 
 # ---------------------------------------------------------------------------
 # Phase 7: Post-Switch Smoke Checks (Auto-Rollback on Any Failure)
@@ -1396,75 +1692,19 @@ run_smoke_checks() {
   local ver_out
   ver_out="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
   if [ "$ver_out" != "$TARGET_SHA" ]; then
-    echo "Smoke check failed: ${BINARY_NAME} version returned '${ver_out}', want '${TARGET_SHA}'" >&2
+    switch_error "Smoke check failed: ${BINARY_NAME} version returned '${ver_out}', want '${TARGET_SHA}'"
     return 1
   fi
 
   local installed_sha
   installed_sha="$(sha256_file "$BACKEND_BIN_PATH")"
   if [ "$installed_sha" != "$EXPECTED_DOKITOOL_SHA256" ]; then
-    echo "Smoke check failed: installed ${BINARY_NAME} SHA-256 (${installed_sha}) != manifest (${EXPECTED_DOKITOOL_SHA256})" >&2
+    switch_error "Smoke check failed: installed ${BINARY_NAME} SHA-256 (${installed_sha}) != manifest (${EXPECTED_DOKITOOL_SHA256})"
     return 1
   fi
 
-  if ! "$SYSTEMCTL_BIN" is-active --quiet "$SERVICE_NAME"; then
-    echo "Smoke check failed: ${SERVICE_NAME} is not active" >&2
-    return 1
-  fi
-
-  # Verify systemd resolved ExecStart points to the target binary and preserves all inherited args.
-  local post_exec
-  post_exec="$("$SYSTEMCTL_BIN" show -p ExecStart "$SERVICE_NAME" 2>/dev/null || true)"
-  if ! POST_EXEC_ENV="$post_exec" WANT_BIN_ENV="$BACKEND_BIN_PATH" WANT_ARGS_ENV="$EFFECTIVE_EXEC_ARGS" "$PYTHON_BIN" - <<'PY'; then
-import os
-import re
-import sys
-
-raw = os.environ["POST_EXEC_ENV"].strip()
-want_bin = os.environ["WANT_BIN_ENV"].strip()
-want_args = os.environ["WANT_ARGS_ENV"].strip()
-
-m = re.search(r"argv\[\]=([^\s;]+)(?:\s+([^;]*?))?\s*;", raw)
-if m:
-    got_bin = m.group(1).strip()
-    got_args = (m.group(2) or "").strip()
-else:
-    val = raw[len("ExecStart="):].strip() if raw.startswith("ExecStart=") else raw
-    parts = val.split(None, 1)
-    got_bin = parts[0] if parts else ""
-    got_args = parts[1].strip() if len(parts) > 1 else ""
-
-if got_bin != want_bin or got_args != want_args:
-    print(f"Smoke check failed: post-switch ExecStart mismatch (got '{got_bin} {got_args}', want '{want_bin} {want_args}')", file=sys.stderr)
-    sys.exit(1)
-PY
-    return 1
-  fi
-
-  local local_resp=""
-  local attempt
-  for attempt in $(seq 1 25); do
-    if local_resp="$("$CURL_BIN" -sS --max-time 3 "${LOCAL_API_URL%/}/api/platforms?schema_version=1.0" 2>/dev/null)" && [ -n "$local_resp" ]; then
-      break
-    fi
-    sleep "$SMOKE_POLL_SLEEP"
-  done
-  if [ -z "$local_resp" ]; then
-    echo "Smoke check failed: local API listener at ${LOCAL_API_URL%/}/api/platforms?schema_version=1.0 did not respond" >&2
-    return 1
-  fi
-  if ! LOCAL_RESP_ENV="$local_resp" "$PYTHON_BIN" - <<'PY'; then
-import json
-import os
-import sys
-
-payload = json.loads(os.environ["LOCAL_RESP_ENV"])
-if payload.get("code") not in ("OK", "SERVICE_NOT_CONFIGURED"):
-    print(f"Smoke check failed: unexpected local listener response code={payload.get('code')}", file=sys.stderr)
-    sys.exit(1)
-PY
-    return 1
-  fi
+  verify_switched_release || return 1
+  check_local_listener || return 1
 
   local public_platforms_json=""
   for attempt in $(seq 1 10); do
@@ -1474,7 +1714,7 @@ PY
     sleep "$SMOKE_POLL_SLEEP"
   done
   if [ -z "$public_platforms_json" ]; then
-    echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 did not respond with HTTP 200" >&2
+    switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 did not respond with HTTP 200"
     return 1
   fi
 
@@ -1506,7 +1746,7 @@ PY
     local yt_helper_resp=""
     yt_helper_resp="$("$CURL_BIN" -sS --max-time 5 "${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0" 2>/dev/null || true)"
     if [ -z "$yt_helper_resp" ]; then
-      echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0 returned empty response" >&2
+      switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0 returned empty response"
       return 1
     fi
     if ! YT_HELPER_RESP_ENV="$yt_helper_resp" YT_HELPER_MODE_ENV="$EXPECT_YOUTUBE_HELPER_MODE" "$PYTHON_BIN" - <<'PY'; then
@@ -1535,7 +1775,7 @@ PY
 
   local homepage_html=""
   if ! homepage_html="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/" 2>/dev/null)" || [ -z "$homepage_html" ]; then
-    echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/ did not return HTTP 200" >&2
+    switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/ did not return HTTP 200"
     return 1
   fi
 
@@ -1561,14 +1801,14 @@ PY
   while IFS= read -r asset_rel; do
     [ -n "$asset_rel" ] || continue
     if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${asset_rel}" 2>/dev/null; then
-      echo "Smoke check failed: homepage asset GET ${PUBLIC_SITE_URL%/}/${asset_rel} did not return HTTP 200" >&2
+      switch_error "Smoke check failed: homepage asset GET ${PUBLIC_SITE_URL%/}/${asset_rel} did not return HTTP 200"
       return 1
     fi
   done <<< "$asset_refs"
 
   if [ -n "$PREV_ASSET_SAMPLE" ]; then
     if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE}" 2>/dev/null; then
-      echo "Smoke check failed: previous release hashed chunk GET ${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE} did not return HTTP 200" >&2
+      switch_error "Smoke check failed: previous release hashed chunk GET ${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE} did not return HTTP 200"
       return 1
     fi
   fi
@@ -1648,7 +1888,7 @@ if expected_zip_sha:
         sys.exit(1)
 '
         then
-          echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed" >&2
+          switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed"
           return 1
         fi
       fi
@@ -1686,7 +1926,7 @@ if actual_zip_sha != expected_zip_sha:
     sys.exit(1)
 '
         then
-          echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/dokitool-chrome-extension.zip verification failed" >&2
+          switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/dokitool-chrome-extension.zip verification failed"
           return 1
         fi
       fi
@@ -1757,7 +1997,7 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
         print(ref)
 '
         ); then
-          echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}${route_path} verification failed" >&2
+          switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}${route_path} verification failed"
           return 1
         fi
         if [ -n "$route_assets" ]; then
@@ -1767,7 +2007,7 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
               *$'\n'"${route_asset}"$'\n'*) continue ;;
             esac
             if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${route_asset}" 2>/dev/null; then
-              echo "Smoke check failed: ${route_path} asset GET ${PUBLIC_SITE_URL%/}/${route_asset} did not return HTTP 200" >&2
+              switch_error "Smoke check failed: ${route_path} asset GET ${PUBLIC_SITE_URL%/}/${route_asset} did not return HTTP 200"
               return 1
             fi
             checked_static_assets+="${route_asset}"$'\n'
@@ -1781,11 +2021,11 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
 }
 
 log "Running post-switch smoke checks..."
-if ! run_smoke_checks; then
-  echo "Error: post-switch smoke checks failed; triggering automatic rollback" >&2
-  rollback_to_previous
+if ! run_smoke_checks || ! verify_switched_release; then
+  switch_error "Error: post-switch smoke checks failed; triggering automatic rollback"
   exit 1
 fi
+SWITCH_ARMED=0
 log "All post-switch smoke checks passed."
 
 # ---------------------------------------------------------------------------
@@ -1817,9 +2057,9 @@ def add_path_protection(raw_path: str) -> None:
     if not raw_path:
         return
     p = Path(raw_path)
-    for candidate in (p, Path(os.path.abspath(raw_path))):
+    for candidate, root in ((p, releases_root), (p.resolve(), releases_root.resolve())):
         try:
-            rel = candidate.relative_to(releases_root)
+            rel = candidate.relative_to(root)
             if rel.parts:
                 protected_names.add(rel.parts[0])
         except ValueError:

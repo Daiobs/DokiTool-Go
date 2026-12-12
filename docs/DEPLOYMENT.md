@@ -123,7 +123,7 @@
    - 对 `frontend-dist.tar.gz` 解包前审查全部归档成员（拒绝绝对路径、`..`、符号链接/硬链接/设备文件），解包后逐文件校验 `frontend_dist_files` 100% 匹配；
    - 执行 `<binary> version`（等于 `manifest.source_sha`）与 `<binary> catalog` 离线自检；
    - 落盘至独立不可变目录 `<releases_root>/<target_sha>/`，规范化目录（`0755`）、静态文件（`0644`）与可执行文件（`0755`）权限，绝不覆写活跃目录。
-3. **不覆盖并入上一版带哈希静态资源**：执行 `cp -n <prev_release>/frontend/dist/assets/* <new_release>/frontend/dist/assets/`，保证已打开旧页面的浏览器懒加载旧 chunk 时永不遇到 `404`。
+3. **为已打开的页面保留静态资源**。两个脚本递归补齐 `assets/` 中缺少的普通文件，不覆盖现有文件，不跟随符号链接。切换后若需自动恢复，会先反向补齐原版本缺少的资源，供已打开新版入口的页面继续懒加载。入口 HTML、Service Worker 和扩展不参与合并。部署先在版本根目录的临时子目录组装，完整后才迁移至目标 SHA。
 4. **排空切换与软链原子替换**：
    - 写入目标 `ExecStart` drop-in（保留完整继承参数与 `ExecReload`），`systemctl daemon-reload` 后先用 `systemctl show -p ExecStart,DropInPaths` 确认最终生效二进制路径与参数无误；
    - 排空停机并确认本地监听端口完全释放后再启动新服务；
@@ -131,7 +131,11 @@
    - 如 `patrol_scripts=true`，同步只读 `/opt/dokitool/prod-smoke/{patrol.py,smoke.py,samples.json}`（`0644 root:root`）；
    - 通过临时软链 `ln -sfn <new_dist> <frontend_symlink>.tmp && mv -T <frontend_symlink>.tmp <frontend_symlink>` 原子切换静态根目录（不清空站点存储、不注销下载 Service Worker）。
    - **多密钥鉴权与运行时热配置 `SIGHUP` 热重载（可选）**：若启用 `DOKITOOL_API_KEYS_FILE`（`ops/examples/api-keys.example.json`，宿主机 `0600`，通过 `printf '%s' "$TOKEN" | ./dokitool hash-token` 离线生成摘要）或 `DOKITOOL_RUNTIME_CONFIG_FILE`（`ops/examples/runtime.example.json`，完整规范见 [CONFIGURATION.md](CONFIGURATION.md)），执行 `systemctl reload dokitool-go` 即可原地无损热重载；校验失败的配置文件自动保留原内存策略。
-5. **一键回滚与离线回滚信任模型**：若切换后任一冒烟门禁失败，立即执行 [`ops/release/rollback.sh`](../ops/release/rollback.sh)（支持 `ops/release/rollback.sh --release <prev_tag>` 或 `<prev_sha>`，可选 `--require-signature`）或按 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) §1.5 还原 drop-in 与静态软链：
+5. **自动恢复与离线回滚**。两个脚本在切换开始至冒烟通过期间持锁处理失败以及 `HUP`、`INT`、`TERM`。本次操作仍返回非零，先核实恢复结果，避免重复切换。断电、`SIGKILL` 等无法执行退出处理的情况需要人工核对。
+   - 恢复命令的输出会在状态核对后集中写出。日志管道断开时，恢复仍会执行并保留原失败状态码。若两路输出都已丢失，请在本次运行使用的临时目录中检查留存的 `dokitool-deploy-stage.*` 或 `dokitool-rollback-stage.*`，结合进程和静态入口确认结果。
+   - 核对恢复后的 drop-in、systemd 已加载的 `ExecStart` 与原始静态软链。原来没有软链时应保持缺失。原来停服时不主动启动，原来运行时还须核对 `MainPID` 对应的 `/proc/<pid>/exe` 与本地 API。宿主机需允许脚本读取该进程路径。
+   - 遇到 `manual inspection required`，不要把服务存活当作已恢复。按日志定位保留的私有暂存目录，核对 `previous-state`、原先存在时的 `prev-dropin.conf`、目标版本目录、进程和静态入口。暂存目录可能被系统清理，请及时在受控位置保全材料，不要公开原始配置。核实并修复后再按 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) 第 1.5 节归档。
+   - 如需另行手动回滚，使用 [`ops/release/rollback.sh`](../ops/release/rollback.sh) 的 `--release <prev_tag>` 或 `<prev_sha>`，可选 `--require-signature`。
    - 回滚全程保持 **100% 离线可用**（不依赖 GitHub API），默认以宿主机 root 不可变目录内的 `release-manifest.json`、二进制 `version`/SHA-256 与 `frontend_dist_files` 逐文件哈希作为核心校验；
    - 若目标已安装目录存在 `release-manifest.json.sig` 且 `/etc/dokitool/allowed_signers` 已录入有效公钥，`rollback.sh` 会自动执行离线 `ssh-keygen -Y verify` 复验（阻断被篡改的 `.sig` 或已被吊销/移除的泄露密钥所签版本）；
    - 对于迁移前的历史未签名/SLSA 旧版（如 `v0.1.9`，磁盘上无 `.sig`），默认允许紧急回滚并打印显式提示（仅在显式传入 `--require-signature` 时拒绝）；常规密钥轮换期间请在 `allowed_signers` 中同时保留旧公钥直至旧版本随 `KEEP_RELEASES=5` 滚动淘汰，仅在密钥泄露吊销时立即删除旧公钥。
