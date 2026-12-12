@@ -244,6 +244,7 @@ url="${!#}"
 case "$url" in
   *"/api/platforms"*)
     if [ "${MOCK_FAIL_SMOKE:-0}" = "1" ] && [[ "$url" == *"snap.example.com"* ]]; then
+      if [ -n "${MOCK_SMOKE_HIT:-}" ]; then : > "$MOCK_SMOKE_HIT"; fi
       exit 22
     fi
     printf '{"code":"OK","data":{"platforms":[{"id":"p0"},{"id":"p1"},{"id":"p2"},{"id":"p3"},{"id":"p4"},{"id":"p5"},{"id":"p6"},{"id":"p7"},{"id":"p8"},{"id":"p9"},{"id":"p10"},{"id":"p11"},{"id":"p12"},{"id":"p13"},{"id":"p14"},{"id":"p15"}]}}\\n'
@@ -699,8 +700,13 @@ exit 22
 
     def test_switch_failures_restore_runtime_dropin_and_relative_link(self) -> None:
         for operation in ("deploy", "rollback"):
-            for fault, expected_rc in (("stop", 4), ("link", 7), ("interrupt", 143)):
-                with self.subTest(operation=operation, fault=fault), tempfile.TemporaryDirectory() as raw:
+            for fault, expected_rc, disconnect in (
+                ("stop", 4, ""), ("link", 7, ""), ("interrupt", 143, ""), ("hup", 129, ""),
+                ("link", 7, "stdout"), ("hup", 129, "stdout"), ("link", 7, "stderr"),
+                ("link", 7, "both"), ("smoke", 1, "both"), ("restore-start", 7, "both"),
+            ):
+                case = self.subTest(operation=operation, fault=fault, disconnect=disconnect)
+                with case, tempfile.TemporaryDirectory() as raw:
                     tmp = Path(raw)
                     sb = self._setup_sandbox(tmp)
                     env = sb["env"]
@@ -722,11 +728,20 @@ exit 22
                     self.assertEqual(link.resolve(strict=True), target)
                     hit = tmp / "hit"
                     env.update(FAULT=fault, HIT=str(hit), REAL_SYSTEMCTL=env["DOKITOOL_SYSTEMCTL_BIN"])
+                    if fault == "restore-start":
+                        env["MOCK_SYSTEMCTL_FAIL_START_SUBSTR"] = OLD_SHA if operation == "deploy" else NEW_SHA
+                    if fault == "smoke":
+                        env["MOCK_FAIL_SMOKE"] = "1"
+                        env["MOCK_SMOKE_HIT"] = str(tmp / "smoke.hit")
                     shim = tmp / "mockbin" / "systemctl"
                     _write_exec(shim, """#!/usr/bin/env bash
 if [ "$FAULT" = stop ] && [ "$1" = stop ] && [ ! -f "$HIT" ]; then
   : > "$HIT"
   exit 4
+fi
+if [ "$1" = daemon-reload ] && [ -f "$HIT" ]; then
+  echo "reloading original unit" || exit 9
+  echo "recovery diagnostic" >&2 || exit 9
 fi
 exec "$REAL_SYSTEMCTL" "$@"
 """)
@@ -734,25 +749,51 @@ exec "$REAL_SYSTEMCTL" "$@"
                     _write_exec(tmp / "mockbin" / "ln", """#!/usr/bin/env bash
 if [ ! -f "$HIT" ]; then
   : > "$HIT"
-  if [ "$FAULT" = link ]; then exit 7; fi
-  sleep 0.5
+  for ((i=0;i<500;i++)); do
+    [ ! -f "$HIT.resume" ] || break
+    sleep 0.02
+  done
+  [ -f "$HIT.resume" ] || exit 8
+  if [ "$FAULT" = link ] || [ "$FAULT" = restore-start ]; then exit 7; fi
 fi
 exec /bin/ln "$@"
 """)
                     with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-                        if fault == "interrupt":
+                        if fault != "stop":
                             deadline = time.monotonic() + 20
                             while not hit.exists() and proc.poll() is None and time.monotonic() < deadline:
                                 time.sleep(0.01)
-                            if hit.exists():
-                                proc.send_signal(signal.SIGTERM)
+                            try:
+                                # Disconnect real pipe readers only after the new process is
+                                # running and before the original frontend link is replaced.
+                                self.assertTrue(hit.exists())
+                                self.assertNotEqual(runtime.read_bytes(), previous)
+                                self.assertNotEqual(dropin.read_bytes(), before)
+                                self.assertEqual(os.readlink(link), relative)
+                                if disconnect in ("stdout", "both"):
+                                    proc.stdout.close()
+                                if disconnect in ("stderr", "both"):
+                                    proc.stderr.close()
+                                if fault in ("interrupt", "hup"):
+                                    proc.send_signal(signal.SIGHUP if fault == "hup" else signal.SIGTERM)
+                            finally:
+                                (tmp / "hit.resume").touch()
                         _, err = proc.communicate(timeout=30)
                     self.assertTrue(hit.exists(), err)
                     self.assertEqual(proc.returncode, expected_rc, err)
-                    self.assertEqual(runtime.read_bytes(), previous, err)
+                    self.assertEqual((tmp / "smoke.hit").exists(), fault == "smoke")
                     self.assertEqual(dropin.read_bytes(), before)
                     self.assertEqual(os.readlink(link), relative)
                     self.assertFalse(list(tmp.glob("current-frontend.tmp.*")))
+                    if fault == "restore-start":
+                        self.assertFalse(runtime.exists())
+                        stage, = tmp.glob("dokitool-*-stage.*")
+                        self.assertEqual((stage / "prev-dropin.conf").read_bytes(), before)
+                        self.assertIn(previous.strip(), (stage / "previous-state").read_bytes())
+                        target_sha = NEW_SHA if operation == "deploy" else OLD_SHA
+                        self.assertTrue((sb["releases_root"] / target_sha / "bin/dokitool").is_file())
+                        continue
+                    self.assertEqual(runtime.read_bytes(), previous, err)
                     self.assertFalse(list(tmp.glob("dokitool-*-stage.*")))
                     self.assertEqual((sb["releases_root"] / NEW_SHA).exists(), operation == "rollback")
 

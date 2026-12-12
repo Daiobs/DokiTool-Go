@@ -174,16 +174,21 @@ SWITCH_ARMED=0
 SWITCH_TMP=""
 INSTALL_DIR=""
 cleanup_stage() {
-  local status=$? keep=0
+  local status=$? keep=0 recovery_output
   trap - EXIT
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
   set +e
   if [ "$SWITCH_ARMED" = 1 ]; then
     [ "$status" -ne 0 ] || status=1
-    if ! restore_previous_release; then
+    # Give recovery and its child commands a live reader even if the caller
+    # disconnected. Deliver diagnostics only after the state checks finish.
+    if recovery_output="$(restore_previous_release 2>&1)"; then
+      printf '%s\n' "$recovery_output"
+    else
       keep=1
+      switch_error "$recovery_output"
       report_recovery_state
-      echo "Error: recovery had partial failures; manual inspection required. Recovery material: $STAGE_DIR. Retaining $RELEASE_TARGET_DIR." >&2
+      switch_error "Error: recovery had partial failures; manual inspection required. Recovery material: $STAGE_DIR. Retaining $RELEASE_TARGET_DIR."
     fi
   fi
   if [ -n "${SWITCH_TMP:-}" ]; then
@@ -203,8 +208,14 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Keep failed writes out of the parent's stdio buffers. Older Bash can
+# otherwise flush them into the next command substitution (e.g. MainPID).
+switch_error() {
+  (printf '%s\n' "$*" >&2) || :
+}
+
 log() {
-  printf '[deploy %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+  (printf '[deploy %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*") || :
 }
 
 sha256_file() {
@@ -1403,7 +1414,7 @@ stop_and_drain_service() {
   fi
   while [ "$old_pid" -gt 0 ] && kill -0 "$old_pid" 2>/dev/null; do
     if [ "$waited" -ge "$STOP_TIMEOUT_SEC" ]; then
-      echo "Error: old process did not exit within ${STOP_TIMEOUT_SEC}s" >&2
+      switch_error "Error: old process did not exit within ${STOP_TIMEOUT_SEC}s"
       return 1
     fi
     sleep 1
@@ -1445,7 +1456,7 @@ PY
     fi
     sleep "$SMOKE_POLL_SLEEP"
   done
-  echo "Error: local API listener did not respond" >&2
+  switch_error "Error: local API listener did not respond"
   return 1
 }
 
@@ -1545,7 +1556,7 @@ report_recovery_state() {
   if previous_link_matches; then frontend=previous
   elif [ "$(readlink "$FRONTEND_SYMLINK")" = "$FRONTEND_TARGET_DIR" ]; then frontend=target
   fi
-  echo "Recovery observation: service=$service frontend=$frontend" >&2
+  switch_error "Recovery observation: service=$service frontend=$frontend"
 }
 
 restore_previous_release() {
@@ -1655,6 +1666,8 @@ touch "$INSTALL_DIR" "$INSTALL_DIR/frontend/dist"
   fi
 } > "${DROPIN_FILE}.tmp.$$"
 chmod 0644 "${DROPIN_FILE}.tmp.$$"
+# A broken diagnostic pipe must not terminate Bash before the EXIT handler.
+trap ':' PIPE
 SWITCH_ARMED=1
 "$PYTHON_BIN" - "$INSTALL_DIR" "$RELEASE_TARGET_DIR" <<'PY'
 import os, sys
@@ -1668,7 +1681,7 @@ mv -f "${DROPIN_FILE}.tmp.$$" "$DROPIN_FILE"
 log "Reloading systemd, draining existing requests, and starting ${SERVICE_NAME}..."
 switch_release || {
   status=$?
-  echo "Error: failed to switch service or frontend; triggering automatic rollback." >&2
+  switch_error "Error: failed to switch service or frontend; triggering automatic rollback."
   exit "$status"
 }
 
@@ -1679,14 +1692,14 @@ run_smoke_checks() {
   local ver_out
   ver_out="$("$BACKEND_BIN_PATH" version 2>/dev/null || true)"
   if [ "$ver_out" != "$TARGET_SHA" ]; then
-    echo "Smoke check failed: ${BINARY_NAME} version returned '${ver_out}', want '${TARGET_SHA}'" >&2
+    switch_error "Smoke check failed: ${BINARY_NAME} version returned '${ver_out}', want '${TARGET_SHA}'"
     return 1
   fi
 
   local installed_sha
   installed_sha="$(sha256_file "$BACKEND_BIN_PATH")"
   if [ "$installed_sha" != "$EXPECTED_DOKITOOL_SHA256" ]; then
-    echo "Smoke check failed: installed ${BINARY_NAME} SHA-256 (${installed_sha}) != manifest (${EXPECTED_DOKITOOL_SHA256})" >&2
+    switch_error "Smoke check failed: installed ${BINARY_NAME} SHA-256 (${installed_sha}) != manifest (${EXPECTED_DOKITOOL_SHA256})"
     return 1
   fi
 
@@ -1701,7 +1714,7 @@ run_smoke_checks() {
     sleep "$SMOKE_POLL_SLEEP"
   done
   if [ -z "$public_platforms_json" ]; then
-    echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 did not respond with HTTP 200" >&2
+    switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/platforms?schema_version=1.0 did not respond with HTTP 200"
     return 1
   fi
 
@@ -1733,7 +1746,7 @@ PY
     local yt_helper_resp=""
     yt_helper_resp="$("$CURL_BIN" -sS --max-time 5 "${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0" 2>/dev/null || true)"
     if [ -z "$yt_helper_resp" ]; then
-      echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0 returned empty response" >&2
+      switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/api/youtube/finalize?schema_version=1.0 returned empty response"
       return 1
     fi
     if ! YT_HELPER_RESP_ENV="$yt_helper_resp" YT_HELPER_MODE_ENV="$EXPECT_YOUTUBE_HELPER_MODE" "$PYTHON_BIN" - <<'PY'; then
@@ -1762,7 +1775,7 @@ PY
 
   local homepage_html=""
   if ! homepage_html="$("$CURL_BIN" -fsS --max-time 5 "${PUBLIC_SITE_URL%/}/" 2>/dev/null)" || [ -z "$homepage_html" ]; then
-    echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/ did not return HTTP 200" >&2
+    switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/ did not return HTTP 200"
     return 1
   fi
 
@@ -1788,14 +1801,14 @@ PY
   while IFS= read -r asset_rel; do
     [ -n "$asset_rel" ] || continue
     if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${asset_rel}" 2>/dev/null; then
-      echo "Smoke check failed: homepage asset GET ${PUBLIC_SITE_URL%/}/${asset_rel} did not return HTTP 200" >&2
+      switch_error "Smoke check failed: homepage asset GET ${PUBLIC_SITE_URL%/}/${asset_rel} did not return HTTP 200"
       return 1
     fi
   done <<< "$asset_refs"
 
   if [ -n "$PREV_ASSET_SAMPLE" ]; then
     if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE}" 2>/dev/null; then
-      echo "Smoke check failed: previous release hashed chunk GET ${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE} did not return HTTP 200" >&2
+      switch_error "Smoke check failed: previous release hashed chunk GET ${PUBLIC_SITE_URL%/}/assets/${PREV_ASSET_SAMPLE} did not return HTTP 200"
       return 1
     fi
   fi
@@ -1875,7 +1888,7 @@ if expected_zip_sha:
         sys.exit(1)
 '
         then
-          echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed" >&2
+          switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/extension-version.json verification failed"
           return 1
         fi
       fi
@@ -1913,7 +1926,7 @@ if actual_zip_sha != expected_zip_sha:
     sys.exit(1)
 '
         then
-          echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/dokitool-chrome-extension.zip verification failed" >&2
+          switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}/helper/dokitool-chrome-extension.zip verification failed"
           return 1
         fi
       fi
@@ -1984,7 +1997,7 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
         print(ref)
 '
         ); then
-          echo "Smoke check failed: GET ${PUBLIC_SITE_URL%/}${route_path} verification failed" >&2
+          switch_error "Smoke check failed: GET ${PUBLIC_SITE_URL%/}${route_path} verification failed"
           return 1
         fi
         if [ -n "$route_assets" ]; then
@@ -1994,7 +2007,7 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
               *$'\n'"${route_asset}"$'\n'*) continue ;;
             esac
             if ! "$CURL_BIN" -fsS --max-time 5 -o /dev/null "${PUBLIC_SITE_URL%/}/${route_asset}" 2>/dev/null; then
-              echo "Smoke check failed: ${route_path} asset GET ${PUBLIC_SITE_URL%/}/${route_asset} did not return HTTP 200" >&2
+              switch_error "Smoke check failed: ${route_path} asset GET ${PUBLIC_SITE_URL%/}/${route_asset} did not return HTTP 200"
               return 1
             fi
             checked_static_assets+="${route_asset}"$'\n'
@@ -2009,7 +2022,7 @@ if os.environ.get("CHECK_ASSETS_ENV") == "1":
 
 log "Running post-switch smoke checks..."
 if ! run_smoke_checks || ! verify_switched_release; then
-  echo "Error: post-switch smoke checks failed; triggering automatic rollback" >&2
+  switch_error "Error: post-switch smoke checks failed; triggering automatic rollback"
   exit 1
 fi
 SWITCH_ARMED=0

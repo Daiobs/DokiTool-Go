@@ -132,6 +132,7 @@
    - 通过临时软链 `ln -sfn <new_dist> <frontend_symlink>.tmp && mv -T <frontend_symlink>.tmp <frontend_symlink>` 原子切换静态根目录（不清空站点存储、不注销下载 Service Worker）。
    - **多密钥鉴权与运行时热配置 `SIGHUP` 热重载（可选）**：若启用 `DOKITOOL_API_KEYS_FILE`（`ops/examples/api-keys.example.json`，宿主机 `0600`，通过 `printf '%s' "$TOKEN" | ./dokitool hash-token` 离线生成摘要）或 `DOKITOOL_RUNTIME_CONFIG_FILE`（`ops/examples/runtime.example.json`，完整规范见 [CONFIGURATION.md](CONFIGURATION.md)），执行 `systemctl reload dokitool-go` 即可原地无损热重载；校验失败的配置文件自动保留原内存策略。
 5. **自动恢复与离线回滚**。两个脚本在切换开始至冒烟通过期间持锁处理失败以及 `HUP`、`INT`、`TERM`。本次操作仍返回非零，先核实恢复结果，避免重复切换。断电、`SIGKILL` 等无法执行退出处理的情况需要人工核对。
+   - 恢复命令的输出会在状态核对后集中写出。日志管道断开时，恢复仍会执行并保留原失败状态码。若两路输出都已丢失，请在本次运行使用的临时目录中检查留存的 `dokitool-deploy-stage.*` 或 `dokitool-rollback-stage.*`，结合进程和静态入口确认结果。
    - 核对恢复后的 drop-in、systemd 已加载的 `ExecStart` 与原始静态软链。原来没有软链时应保持缺失。原来停服时不主动启动，原来运行时还须核对 `MainPID` 对应的 `/proc/<pid>/exe` 与本地 API。宿主机需允许脚本读取该进程路径。
    - 遇到 `manual inspection required`，不要把服务存活当作已恢复。按日志定位保留的私有暂存目录，核对 `previous-state`、原先存在时的 `prev-dropin.conf`、目标版本目录、进程和静态入口。暂存目录可能被系统清理，请及时在受控位置保全材料，不要公开原始配置。核实并修复后再按 [RELEASE-RECEIPT.md](RELEASE-RECEIPT.md) 第 1.5 节归档。
    - 如需另行手动回滚，使用 [`ops/release/rollback.sh`](../ops/release/rollback.sh) 的 `--release <prev_tag>` 或 `<prev_sha>`，可选 `--require-signature`。
