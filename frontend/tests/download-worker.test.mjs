@@ -590,7 +590,7 @@ test('finished elapsed time and average speed remain stable across later queries
 test('worker reports its build and separates total elapsed time from transfer speed', async t => {
   const h = harness(async () => media()); t.after(() => h.close());
   const ping = await h.send({ action: 'ping' });
-  assert.equal(ping.workerBuild, 'downloads-20261208.1');
+  assert.equal(ping.workerBuild, 'downloads-20261212.1');
   assert.equal(ping.capabilities.admission, true);
   await h.start(1, [], { startedAt: 995_000 });
   assert.equal((await h.query(1)).elapsed, 5);
@@ -2419,4 +2419,71 @@ test('smallRouteFailover: pre-header blackhole (5s) and pre-commit trickle (1.5s
     assert.equal((await reader.read()).done, true);
     assert.equal((await h.query(5)).status, 'completed');
   }
+});
+
+test('cancel and query arriving while START awaits IndexedDB serialize cleanly with zero media fetch', async t => {
+  let releaseGet;
+  const baseDb = fakeIndexedDB();
+  const delayedDb = {
+    open(name, version) {
+      const req = baseDb.open(name, version);
+      const origOnSuccess = req;
+      const wrapped = {};
+      Object.defineProperty(wrapped, 'onupgradeneeded', { set(fn) { req.onupgradeneeded = fn; } });
+      Object.defineProperty(wrapped, 'onerror', { set(fn) { req.onerror = fn; } });
+      Object.defineProperty(wrapped, 'onblocked', { set(fn) { req.onblocked = fn; } });
+      Object.defineProperty(wrapped, 'onsuccess', {
+        set(fn) {
+          req.onsuccess = () => {
+            const db = req.result;
+            const origTx = db.transaction.bind(db);
+            db.transaction = (storeName, mode) => {
+              const tx = origTx(storeName, mode);
+              const origOs = tx.objectStore.bind(tx);
+              tx.objectStore = (sName) => {
+                const os = origOs(sName);
+                const origGet = os.get.bind(os);
+                os.get = (key) => {
+                  const getReq = origGet(key);
+                  if (mode === 'readonly' && !releaseGet) {
+                    const proxyReq = { result: undefined, onsuccess: null };
+                    releaseGet = () => { proxyReq.result = getReq.result; proxyReq.onsuccess?.(); };
+                    return proxyReq;
+                  }
+                  return getReq;
+                };
+                return os;
+              };
+              return tx;
+            };
+            wrapped.result = db;
+            fn();
+          };
+        },
+      });
+      void origOnSuccess;
+      return wrapped;
+    },
+  };
+
+  let fetches = 0;
+  const h = harness(async () => { fetches++; return media(); }, delayedDb);
+  t.after(() => h.close());
+
+  const startPromise = h.admit(1);
+  await new Promise(r => setImmediate(r));
+  assert.ok(releaseGet, 'start should be suspended awaiting store.get');
+
+  // Cancel arrives while start is still awaiting IndexedDB!
+  const cancelPromise = h.cancel(1);
+  const queryPromise = h.query(1);
+  await new Promise(r => setImmediate(r));
+
+  releaseGet();
+  const [startReply, cancelReply, queryReply] = await Promise.all([startPromise, cancelPromise, queryPromise]);
+  assert.equal(startReply.error, undefined);
+  assert.equal(cancelReply.error, undefined, 'cancel must not fail with task-not-found during START IDB read');
+  assert.equal(cancelReply.snapshot?.status, 'cancelled');
+  assert.equal(queryReply?.status, 'cancelled');
+  assert.equal(fetches, 0, 'cancelled task must never fetch media');
 });

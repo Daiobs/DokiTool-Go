@@ -94,6 +94,7 @@ export const useVideoStore = defineStore("video", () => {
       updateDownload(id, {
         status: "cancelled",
         statusText: "已取消",
+        statusMessage: null,
         speed: 0,
         observation: undefined,
         abortController: null,

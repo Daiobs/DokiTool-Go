@@ -1,6 +1,6 @@
 import { StreamingPreStartError, StreamingUnavailableError, type DownloadObserver, type DownloadRequest, type DownloadSnapshot } from "./types";
 import { releaseBridge, retainBridge } from "./bridge";
-import { existingWorker, PROTOCOL, rpc, WorkerRequestError, workerSession, type WorkerSession } from "./session";
+import { existingWorker, PROTOCOL, rpc, syncSessionInstance, WorkerRequestError, workerSession, type WorkerSession } from "./session";
 
 const STORAGE_KEY = "dokitool-downloads-v1";
 const RECOVERY_MS = 60_000;
@@ -11,6 +11,8 @@ interface TaskRecord {
   snapshot: DownloadSnapshot;
   owner?: WorkerSession;
   confirmed: boolean;
+  /** True only for a freshly started task before the active execution instance confirms ownership. */
+  awaitingStart: boolean;
   uncertain: boolean;
   checkedExpiredResult?: boolean;
   cancelRequested: boolean;
@@ -64,7 +66,7 @@ function record(key: TaskKey): TaskRecord {
     delete key.result;
     key.last = saved;
   }
-  return { key, confirmed: !!saved, uncertain: !!key.recoveryDeadline, cancelRequested: key.cancelRequested === true, observers: new Set(), snapshot: saved ? { ...saved, ...(key.workerInstance && !saved.workerInstance ? { workerInstance: key.workerInstance } : {}), url: "" } : {
+  return { key, confirmed: !!saved, awaitingStart: false, uncertain: !!key.recoveryDeadline, cancelRequested: key.cancelRequested === true, observers: new Set(), snapshot: saved ? { ...saved, ...(key.workerInstance && !saved.workerInstance ? { workerInstance: key.workerInstance } : {}), url: "" } : {
     id: key.id, transport: "browser_streaming", status: "queued", filename: key.filename,
     ...(key.workerInstance ? { workerInstance: key.workerInstance } : {}),
     url: "", loaded: 0, total: 0, speed: 0, elapsed: 0, averageSpeed: 0,
@@ -93,6 +95,7 @@ function unknown(task: TaskRecord): void {
 
 function ownerGone(task: TaskRecord): void {
   task.key.ownerGone = true;
+  task.awaitingStart = false;
   releaseBridge(task.key.id);
   unknown(task);
 }
@@ -114,17 +117,31 @@ function accept(task: TaskRecord, snapshot: DownloadSnapshot): void {
   // this page to progress; those pushes must not reopen automatic observation.
   if (task.checkedExpiredResult && expired(task) && !terminal(snapshot)) return;
   const previous = task.snapshot;
+  const wasConfirmed = task.confirmed;
   const recovering = task.uncertain || !!task.key.recoveryDeadline;
   if (snapshot.id !== task.key.id) return;
-  if (previous.workerInstance && snapshot.workerInstance !== previous.workerInstance) return;
-  if (snapshot.workerInstance === previous.workerInstance && snapshot.revision !== undefined && previous.revision !== undefined) {
+  // Before the first authoritative snapshot for a newly started task arrives,
+  // `previous.workerInstance` is only the pre-START ping hint. If the same
+  // ServiceWorker version restarted in the tiny window between ping and START,
+  // bind the execution instance that actually accepted this task's (id, token).
+  // Once bound (or restored from storage, or marked ownerGone), ownership is immutable.
+  const canBindInstance = task.awaitingStart && !task.key.ownerGone;
+  if (!canBindInstance && previous.workerInstance && snapshot.workerInstance !== previous.workerInstance) return;
+  if (!canBindInstance && snapshot.workerInstance === previous.workerInstance && snapshot.revision !== undefined && previous.revision !== undefined) {
     if (snapshot.revision < previous.revision) return;
-  } else if (!terminal(snapshot)) {
+  } else if (!canBindInstance && !terminal(snapshot)) {
     // Workers installed before admission/revisions remain usable until they retire.
     const phase = { queued: 0, preparing: 1, downloading: 2 };
     if (snapshot.loaded < previous.loaded || (phase[snapshot.status as keyof typeof phase] ?? 0) < (phase[previous.status as keyof typeof phase] ?? 0)) return;
   }
+  if (snapshot.workerInstance) {
+    task.key.workerInstance = snapshot.workerInstance;
+    if (task.owner && snapshot.workerInstance !== previous.workerInstance) {
+      syncSessionInstance(task.owner.worker, snapshot.workerInstance);
+    }
+  }
   task.snapshot = { ...snapshot, workerBuild: snapshot.workerBuild || task.owner?.build || "legacy" };
+  task.awaitingStart = false;
   task.confirmed = true;
   task.uncertain = false;
   delete task.key.recoveryDeadline;
@@ -140,7 +157,7 @@ function accept(task: TaskRecord, snapshot: DownloadSnapshot): void {
     saveTasks();
     if (!pending().length) { clearInterval(pollTimer); pollTimer = undefined; }
   } else {
-    if (recovering || Date.now() - savedProgressAt >= 5000) { savedProgressAt = Date.now(); saveTasks(); }
+    if (!wasConfirmed || recovering || Date.now() - savedProgressAt >= 5000) { savedProgressAt = Date.now(); saveTasks(); }
     if (task.owner?.admission && snapshot.delivery === "ready") deliver(task, `/downloads/file/${task.key.id}/${task.key.token}`);
     watch();
   }
@@ -237,6 +254,7 @@ function cancel(task: TaskRecord): Promise<void> {
       if (!owner || owner.worker.state === "redundant" || task.key.ownerGone) { ownerGone(task); throw new Error("无法确认原下载任务状态"); }
       const reply = await rpc(owner.worker, { action: "cancel", id: task.key.id, token: task.key.token });
       if (reply.snapshot) accept(task, reply.snapshot);
+      if (!terminal(task.snapshot)) throw new Error("无法确认取消结果，请稍后检查下载状态");
     } catch (error) {
       unknown(task); watch();
       throw error;
@@ -276,6 +294,7 @@ export async function downloadStreaming(request: DownloadRequest, signal: AbortS
   listen();
   const task = record({ id: request.id, token: crypto.randomUUID().replaceAll("-", ""), filename: request.filename, savedAt: Date.now() });
   task.owner = owner;
+  task.awaitingStart = true;
   if (owner.instance) task.key.workerInstance = owner.instance;
   task.snapshot = { ...task.snapshot, url: request.url, workerBuild: owner.build,
     ...(owner.instance ? { workerInstance: owner.instance } : {}),
@@ -287,7 +306,7 @@ export async function downloadStreaming(request: DownloadRequest, signal: AbortS
     const unsubscribe = subscribe(task, snapshot => {
       if (finished) return;
       onUpdate(snapshot);
-      if (snapshot.recoveryExpired) { reject(stateUnknown(snapshot.error)); return; }
+      if (snapshot.recoveryExpired || snapshot.ownerGone) { reject(stateUnknown(snapshot.error)); return; }
       if (!terminal(snapshot)) return;
       finished = true; cleanup();
       (snapshot.status === "completed" || snapshot.status === "manual") ? resolve(snapshot) : reject(snapshot.status === "cancelled" ? abortError() : new Error(snapshot.error || "下载中断"));
@@ -305,7 +324,7 @@ export async function downloadStreaming(request: DownloadRequest, signal: AbortS
     void rpc(owner.worker, { action: "start", request, token: task.key.token, ...(owner.admission ? { admission: true } : {}) }).then(reply => {
       if (reply.snapshot) accept(task, reply.snapshot);
       if (finished) return;
-      if (signal.aborted) { onAbort(); return; }
+      if (signal.aborted || task.cancelRequested) { onAbort(); return; }
       if (!owner.admission) deliver(task, reply.downloadUrl || "");
       watch();
     }).catch(error => {

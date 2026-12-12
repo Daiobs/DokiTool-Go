@@ -1550,3 +1550,230 @@ test('R193-01: post-START failures and pre-START aborts never invoke probeNative
     assert.equal(h.api.hasStreamingTask(req.id), false);
   }
 });
+
+test('same-version SW execution restart refreshes ping and delivers 2 concurrent + 1 queued tasks through real manager', async t => {
+  let currentInstance = 'sw-instance-alpha';
+  let revisionSeq = 0;
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return { ...admissionPing, workerInstance: currentInstance };
+    if (message.action === 'start') {
+      const id = message.request.id;
+      const snap = admittedState('ready', ++revisionSeq, { id, filename: message.request.filename, workerInstance: currentInstance });
+      return { snapshot: snap };
+    }
+    return undefined;
+  }, { withManager: true });
+
+  const manager = h.api.createDownloadManager({
+    downloadStreaming: h.api.downloadStreaming,
+    probeNative: async () => null,
+    handoffNative: () => { throw new Error('unexpected native handoff'); },
+    downloadBlob: async () => { throw new Error('must not bypass SW to Blob'); },
+  });
+
+  // 1. Two initial downloads succeed on sw-instance-alpha
+  const req1 = { ...request, id: 'cont0000000000001', filename: 'img1.jpg' };
+  const req2 = { ...request, id: 'cont0000000000002', filename: 'img2.jpg' };
+  const p1 = manager.run(req1, new AbortController().signal, () => {});
+  const p2 = manager.run(req2, new AbortController().signal, () => {});
+  await flush();
+  assert.equal(h.messages.filter(m => m.action === 'ping').length, 1, 'concurrent starts share 1 ping');
+  h.update(admittedState('claimed', ++revisionSeq, { id: req1.id, filename: req1.filename, status: 'completed', loaded: 202546, total: 202546, workerInstance: currentInstance }));
+  h.update(admittedState('claimed', ++revisionSeq, { id: req2.id, filename: req2.filename, status: 'completed', loaded: 202546, total: 202546, workerInstance: currentInstance }));
+  assert.equal((await p1).status, 'completed');
+  assert.equal((await p2).status, 'completed');
+  h.tick(4000); // release bridge after grace window
+
+  // 2. Same ServiceWorker JS object restarts execution with a brand-new workerInstance
+  currentInstance = 'sw-instance-beta';
+  const reqA = { ...request, id: 'cont0000000000003', filename: 'imgA.jpg' };
+  const reqB = { ...request, id: 'cont0000000000004', filename: 'imgB.jpg' };
+  const reqC = { ...request, id: 'cont0000000000005', filename: 'imgC.jpg' };
+  const obsA = [], obsB = [], obsC = [];
+  const pA = manager.run(reqA, new AbortController().signal, s => obsA.push(s));
+  const pB = manager.run(reqB, new AbortController().signal, s => obsB.push(s));
+  const pC = manager.run(reqC, new AbortController().signal, s => obsC.push(s));
+  await flush();
+
+  // Concurrent A and B share 1 fresh ping and both claim attachments on sw-instance-beta; C stays queued
+  assert.equal(h.messages.filter(m => m.action === 'ping').length, 2, 'new download batch refreshes ping once');
+  assert.equal(h.attachments.length, 4, 'A and B must open attachments on sw-instance-beta');
+  assert.equal(obsA.at(-1)?.workerInstance, 'sw-instance-beta');
+  assert.equal(obsB.at(-1)?.workerInstance, 'sw-instance-beta');
+  assert.equal(obsC.at(-1)?.status, 'queued');
+
+  // Complete A -> C leaves queue, opens attachment on sw-instance-beta, and completes!
+  h.update(admittedState('claimed', ++revisionSeq, { id: reqA.id, filename: reqA.filename, status: 'completed', loaded: 202546, total: 202546, workerInstance: 'sw-instance-beta' }));
+  assert.equal((await pA).status, 'completed');
+  await flush();
+  assert.equal(h.attachments.length, 5, 'C must leave queue and open attachment');
+  assert.equal(obsC.at(-1)?.workerInstance, 'sw-instance-beta');
+
+  h.update(admittedState('claimed', ++revisionSeq, { id: reqB.id, filename: reqB.filename, status: 'completed', loaded: 202546, total: 202546, workerInstance: 'sw-instance-beta' }));
+  h.update(admittedState('claimed', ++revisionSeq, { id: reqC.id, filename: reqC.filename, status: 'completed', loaded: 202546, total: 202546, workerInstance: 'sw-instance-beta' }));
+  assert.equal((await pB).status, 'completed');
+  assert.equal((await pC).status, 'completed');
+  assert.equal(h.messages.filter(m => m.action === 'start').length, 5, 'exactly one START per click');
+});
+
+test('TOCTOU restart between ping and START binds accepting execution instance and locks ownership afterward', async t => {
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return { ...admissionPing, workerInstance: 'sw-instance-alpha' };
+    if (message.action === 'start') {
+      // Simulate worker restarting right between ping and START: beta actually accepts START
+      return { snapshot: admittedState('ready', 2, { id: message.request.id, workerInstance: 'sw-instance-beta' }) };
+    }
+    return undefined;
+  });
+  const observed = [];
+  const task = h.api.downloadStreaming(request, new AbortController().signal, s => observed.push(s));
+  await flush();
+  assert.equal(h.attachments.length, 1, 'beta ready reply must open attachment');
+  assert.equal(observed.at(-1)?.workerInstance, 'sw-instance-beta');
+  const persisted = JSON.parse(h.storage.get('dokitool-downloads-v1') || '[]');
+  assert.equal(persisted[0]?.workerInstance, 'sw-instance-beta', 'newly bound workerInstance must persist immediately');
+
+  // Once bound to beta, a spoofed/conflicting snapshot from gamma must be rejected!
+  h.update(admittedState('claimed', 99, { status: 'completed', workerInstance: 'sw-instance-gamma' }));
+  assert.notEqual(observed.at(-1)?.status, 'completed', 'different instance must never hijack confirmed task');
+
+  // Authoritative completion from beta succeeds
+  h.update(admittedState('claimed', 3, { status: 'completed', loaded: 1024, total: 1024, workerInstance: 'sw-instance-beta' }));
+  const done = await task;
+  assert.equal(done.status, 'completed');
+  assert.equal(done.workerInstance, 'sw-instance-beta');
+});
+
+test('TOCTOU restart plus lost START ACK recovers via query once without duplicate START', async t => {
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return { ...admissionPing, workerInstance: 'sw-instance-alpha' };
+    if (message.action === 'start') return undefined; // ACK lost after beta created the task
+    if (message.action === 'query') {
+      return {
+        workerInstance: 'sw-instance-beta',
+        snapshots: [admittedState('ready', 2, { id: request.id, workerInstance: 'sw-instance-beta' })],
+      };
+    }
+    return undefined;
+  });
+  const observed = [];
+  const task = h.api.downloadStreaming(request, new AbortController().signal, s => observed.push(s));
+  const rejected = assert.rejects(task, err => err.name === 'StreamingStateUnknownError');
+  await flush();
+  h.tick(8000);
+  await rejected;
+  assert.equal(h.attachments.length, 0);
+
+  // Query discovers beta actually admitted the task -> binds beta and claims exactly once
+  await h.poll();
+  assert.equal(h.attachments.length, 1);
+  assert.equal(observed.at(-1)?.workerInstance, 'sw-instance-beta');
+  assert.equal(observed.at(-1)?.observation, undefined);
+  assert.equal(h.messages.filter(m => m.action === 'start').length, 1);
+  h.update(admittedState('claimed', 3, { status: 'completed', workerInstance: 'sw-instance-beta' }));
+  assert.equal(observed.at(-1)?.status, 'completed');
+});
+
+test('in-flight same-version worker termination releases manager slots promptly on ownerGone so queued 3rd task completes', async t => {
+  let currentInstance = 'sw-instance-alpha';
+  let rev = 0;
+  const activeIds = new Set();
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return { ...admissionPing, workerInstance: currentInstance };
+    if (message.action === 'start') {
+      activeIds.add(`${currentInstance}:${message.request.id}`);
+      return { snapshot: admittedState('ready', ++rev, { id: message.request.id, filename: message.request.filename, workerInstance: currentInstance }) };
+    }
+    if (message.action === 'query') {
+      const snapshots = [];
+      const unavailable = [];
+      for (const item of message.tasks || []) {
+        if (activeIds.has(`${currentInstance}:${item.id}`)) {
+          snapshots.push(admittedState('claimed', ++rev, { id: item.id, workerInstance: currentInstance }));
+        } else {
+          unavailable.push({ id: item.id, ownerGone: Boolean(item.workerInstance && item.workerInstance !== currentInstance) });
+        }
+      }
+      return { workerInstance: currentInstance, snapshots, unavailable };
+    }
+    return undefined;
+  }, { withManager: true });
+
+  const manager = h.api.createDownloadManager({
+    downloadStreaming: h.api.downloadStreaming,
+    probeNative: async () => null,
+    handoffNative: () => { throw new Error('unexpected native handoff'); },
+    downloadBlob: async () => { throw new Error('in-flight termination must never launch duplicate Blob'); },
+  });
+
+  const req1 = { ...request, id: 'inflight000000001', filename: 'slow1.mp4' };
+  const req2 = { ...request, id: 'inflight000000002', filename: 'slow2.mp4' };
+  const req3 = { ...request, id: 'inflight000000003', filename: 'next3.jpg' };
+  const obs1 = [], obs2 = [], obs3 = [];
+  const p1 = manager.run(req1, new AbortController().signal, s => obs1.push(s));
+  const p2 = manager.run(req2, new AbortController().signal, s => obs2.push(s));
+  const p3 = manager.run(req3, new AbortController().signal, s => obs3.push(s));
+  const p1Unknown = assert.rejects(p1, err => err.name === 'StreamingStateUnknownError');
+  const p2Unknown = assert.rejects(p2, err => err.name === 'StreamingStateUnknownError');
+  await flush();
+  assert.equal(obs3.at(-1)?.status, 'queued');
+
+  // Terminate SW mid-transfer: alpha dies, beta starts up
+  currentInstance = 'sw-instance-beta';
+  await h.poll();
+  await Promise.all([p1Unknown, p2Unknown]);
+
+  // Task 1 & 2 are honestly unknown + ownerGone (no fake completion, no duplicate START)
+  assert.equal(obs1.at(-1)?.ownerGone, true);
+  assert.equal(obs1.at(-1)?.observation, 'unknown');
+  assert.equal(obs2.at(-1)?.ownerGone, true);
+  assert.equal(obs2.at(-1)?.observation, 'unknown');
+  // Conflicting completion from beta must NEVER hijack task 1
+  h.update(admittedState('claimed', ++rev, { id: req1.id, status: 'completed', workerInstance: 'sw-instance-beta' }));
+  assert.notEqual(obs1.at(-1)?.status, 'completed');
+
+  // Task 3 immediately left queue, started on sw-instance-beta, and completes!
+  await flush();
+  assert.equal(obs3.at(-1)?.workerInstance, 'sw-instance-beta');
+  h.update(admittedState('claimed', ++rev, { id: req3.id, filename: req3.filename, status: 'completed', loaded: 2048, total: 2048, workerInstance: 'sw-instance-beta' }));
+  assert.equal((await p3).status, 'completed');
+  assert.equal(h.messages.filter(m => m.action === 'start').length, 3, '0 duplicate STARTs for interrupted tasks');
+
+  // Task 1 & 2 reach bounded recoveryExpired at 60s
+  h.advance(60_001);
+  await h.poll();
+  assert.equal(obs1.at(-1)?.recoveryExpired, true);
+  assert.equal(obs2.at(-1)?.recoveryExpired, true);
+});
+
+test('cancelStreaming fails closed when cancel reply is unconfirmed or from wrong workerInstance, and store.cancelDownload clears stale statusMessage', async t => {
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return { ...admissionPing, workerInstance: 'sw-instance-alpha' };
+    if (message.action === 'start') return { snapshot: admittedState('waiting', 1, { workerInstance: 'sw-instance-alpha' }) };
+    if (message.action === 'cancel') return { snapshot: admittedState('waiting', 2, { status: 'cancelled', workerInstance: 'sw-instance-wrong' }) };
+    return undefined;
+  }, { withStore: true });
+
+  const observed = [];
+  const task = h.api.downloadStreaming(request, new AbortController().signal, s => observed.push(s));
+  void task.catch(() => {});
+  await flush();
+
+  await assert.rejects(h.api.cancelStreaming(request.id), /无法确认取消结果/);
+  assert.equal(observed.at(-1)?.observation, 'unknown');
+  assert.notEqual(observed.at(-1)?.status, 'cancelled', 'mismatched workerInstance cancel reply must not mark cancelled');
+
+  // Verify videoStore.cancelDownload clears stale statusMessage
+  const store = h.api.useVideoStore(h.api.createPinia());
+  const id = store.addDownload({ filename: 'test.jpg' });
+  store.updateDownload(id, {
+    status: 'queued',
+    statusText: '排队中...',
+    statusMessage: { key: 'status_queued' },
+  });
+  store.cancelDownload(id);
+  const cancelled = store.downloads.find(d => d.id === id);
+  assert.equal(cancelled?.status, 'cancelled');
+  assert.equal(cancelled?.statusText, '已取消');
+  assert.equal(cancelled?.statusMessage, null);
+});

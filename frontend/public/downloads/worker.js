@@ -4,7 +4,7 @@ import { attachmentFormat, cleanFilename } from "./media-format.js";
 import { resolveDecodedLength } from "./decoded-length.js";
 import { readCandidate, validCandidate, reportTbvideo } from "./tbvideo.js";
 const PROTOCOL = 1;
-const BUILD = "downloads-20261208.1";
+const BUILD = "downloads-20261212.1";
 const INSTANCE = crypto.randomUUID();
 const store = createTaskStore();
 const MAX_ACTIVE = 2;
@@ -33,6 +33,7 @@ const WORKER_CONTROL_CHANNEL = "dokitool-download-worker-control";
 const WORKER_IDLE_PROBE_MS = 80;
 const tasks = new Map();
 const history = new Map();
+const pendingStarts = new Map();
 const queue = [];
 let active = 0;
 let historyTimer;
@@ -1146,55 +1147,67 @@ self.addEventListener("message", event => {
       if (message.action === "start") {
         const request = message.request;
         if (!validKey(request?.id) || !validKey(message.token)) throw new Error("无效下载任务");
-        let task = tasks.get(request.id);
-        const stored = !task && !history.has(request.id) ? await store.get(request.id) : null;
-        // Another START may have admitted this ID while storage was pending.
-        task = tasks.get(request.id);
-        const previous = history.get(request.id) || (stored && { token: stored.token, result: stored.snapshot });
-        if ((task || previous) && (task || previous).token !== message.token) throw new Error("下载任务无访问权限");
-        if (previous) {
-          if (!terminal(previous.result.status)) throw new Error("原执行实例已结束，不能重新启动同一任务");
-          port.postMessage({ snapshot: { url: "", ...previous.result } }); return;
-        }
-        let created = false;
-        if (!task) {
-          if (tasks.size >= 100) throw new Error("下载任务过多，请清理后重试");
-          const tbvideo = request.tbvideo === true;
-          if (tbvideo && (!validCandidate(request.url) || request.routes?.some(url => url !== request.url))) {
-            throw new Error("无效下载线路");
+        let releaseStart;
+        const gate = new Promise(resolve => { releaseStart = resolve; });
+        const priorStart = pendingStarts.get(request.id);
+        const chain = (priorStart || Promise.resolve()).then(() => gate);
+        pendingStarts.set(request.id, chain);
+        try {
+          if (priorStart) await priorStart;
+          let task = tasks.get(request.id);
+          const stored = !task && !history.has(request.id) ? await store.get(request.id) : null;
+          // Another START may have admitted this ID while storage was pending.
+          task = tasks.get(request.id);
+          const previous = history.get(request.id) || (stored && { token: stored.token, result: stored.snapshot });
+          if ((task || previous) && (task || previous).token !== message.token) throw new Error("下载任务无访问权限");
+          if (previous) {
+            if (!terminal(previous.result.status)) throw new Error("原执行实例已结束，不能重新启动同一任务");
+            port.postMessage({ snapshot: { url: "", ...previous.result } }); return;
           }
-          const routes = [...new Set([request.url, ...(request.routes || [])].slice(0, 10).map(sourceUrl))].slice(0, 3);
-          if (!routes.length) throw new Error("资源地址为空");
-          const now = Date.now();
-          const startedAt = Number.isFinite(request.startedAt) && request.startedAt > 0 && request.startedAt <= now ? request.startedAt : now;
-          task = {
-            token: message.token, routes, smallRouteFailover: request.smallRouteFailover === true && routes.length > 1,
-            tbvideo, tbvideoEvent: tbvideo ? request.tbvideoEvent : undefined, sourceSizes: request.sourceSizes, formatMime: request.formatMime,
-            controller: new AbortController(), subscribers: new Set(),
-            startedAt, publishedAt: now, revision: 0, admission: message.admission === true,
-            state: { id: request.id, transport: "browser_streaming", status: "queued", filename: cleanFilename(request.filename), url: tbvideo ? "" : routes[0], loaded: 0, total: 0, totalIsExact: false, speed: 0, elapsed: 0, averageSpeed: 0,
-              ...(tbvideo ? { tbvideoAttempted: false } : {}),
-              ...(message.admission === true ? { delivery: "waiting" } : {}) },
-          };
-          tasks.set(request.id, task);
-          created = true;
+          let created = false;
+          if (!task) {
+            if (tasks.size >= 100) throw new Error("下载任务过多，请清理后重试");
+            const tbvideo = request.tbvideo === true;
+            if (tbvideo && (!validCandidate(request.url) || request.routes?.some(url => url !== request.url))) {
+              throw new Error("无效下载线路");
+            }
+            const routes = [...new Set([request.url, ...(request.routes || [])].slice(0, 10).map(sourceUrl))].slice(0, 3);
+            if (!routes.length) throw new Error("资源地址为空");
+            const now = Date.now();
+            const startedAt = Number.isFinite(request.startedAt) && request.startedAt > 0 && request.startedAt <= now ? request.startedAt : now;
+            task = {
+              token: message.token, routes, smallRouteFailover: request.smallRouteFailover === true && routes.length > 1,
+              tbvideo, tbvideoEvent: tbvideo ? request.tbvideoEvent : undefined, sourceSizes: request.sourceSizes, formatMime: request.formatMime,
+              controller: new AbortController(), subscribers: new Set(),
+              startedAt, publishedAt: now, revision: 0, admission: message.admission === true,
+              state: { id: request.id, transport: "browser_streaming", status: "queued", filename: cleanFilename(request.filename), url: tbvideo ? "" : routes[0], loaded: 0, total: 0, totalIsExact: false, speed: 0, elapsed: 0, averageSpeed: 0,
+                ...(tbvideo ? { tbvideoAttempted: false } : {}),
+                ...(message.admission === true ? { delivery: "waiting" } : {}) },
+            };
+            tasks.set(request.id, task);
+            created = true;
+          }
+          task.subscribers.add(client.id);
+          if (created) {
+            void persist(task);
+            if (task.admission) { queue.push(task); drain(); }
+            else awaitClaim(task);
+          }
+          port.postMessage({ snapshot: snapshot(task),
+            ...(task.admission ? {} : { downloadUrl: `/downloads/file/${request.id}/${task.token}` }) });
+          // Acknowledge setup only. Keeping this event open for the whole download
+          // triggers Chromium's extended-event deadline even while bytes flow.
+          return;
+        } finally {
+          releaseStart();
+          if (pendingStarts.get(request.id) === chain) pendingStarts.delete(request.id);
         }
-        task.subscribers.add(client.id);
-        if (created) {
-          void persist(task);
-          if (task.admission) { queue.push(task); drain(); }
-          else awaitClaim(task);
-        }
-        port.postMessage({ snapshot: snapshot(task),
-          ...(task.admission ? {} : { downloadUrl: `/downloads/file/${request.id}/${task.token}` }) });
-        // Acknowledge setup only. Keeping this event open for the whole download
-        // triggers Chromium's extended-event deadline even while bytes flow.
-        return;
       }
       if (message.action === "query") {
         const result = [], unavailable = [];
         for (const key of (message.tasks || []).slice(0, 100)) {
           if (!validKey(key.id) || !validKey(key.token)) continue;
+          if (pendingStarts.has(key.id)) await pendingStarts.get(key.id);
           const task = tasks.get(key.id);
           if (task && task.token === key.token) { await task.settling; task.subscribers.add(client.id); result.push(snapshot(task)); }
           else {
@@ -1213,6 +1226,7 @@ self.addEventListener("message", event => {
         port.postMessage({ snapshots: result, unavailable, workerBuild: BUILD, workerInstance: INSTANCE }); return;
       }
       if (!validKey(message.id) || !validKey(message.token)) throw new Error("无效下载任务");
+      if (pendingStarts.has(message.id)) await pendingStarts.get(message.id);
       const task = tasks.get(message.id);
       const stored = !task && !history.has(message.id) ? await store.get(message.id) : null;
       const previous = history.get(message.id) || (stored && terminal(stored.snapshot.status) ? { token: stored.token, result: { url: "", ...stored.snapshot } } : null);
