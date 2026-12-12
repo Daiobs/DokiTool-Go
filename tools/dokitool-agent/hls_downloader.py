@@ -421,11 +421,14 @@ def _check_sidx_extent(data: bytes, start: int, end: int) -> None:
             raise HLSDownloadError("Truncated HLS fMP4 indexed media")
 
 
-def _write_fmp4_part(handle: Any, data: bytes, *, segment: HLSSegment, last: bool) -> None:
+def _write_fmp4_part(
+    handle: Any, data: bytes, *, segment: HLSSegment, initialized: bool, last: bool,
+) -> None:
     """Validate top-level box boundaries and preserve each fragment's original EOF."""
     pos = 0
     to_eof: int | None = None
-    has_movie = False
+    has_movie = initialized
+    has_payload = False
     needs_data = False
     has_fragment = False
     while pos < len(data):
@@ -450,16 +453,24 @@ def _write_fmp4_part(handle: Any, data: bytes, *, segment: HLSSegment, last: boo
         elif kind == b"moov" and size > header:
             has_movie = True
         elif kind == b"moof":
+            # With no MAP, the first actual media segment must provide its
+            # own initialization before any movie fragment, even after GAPs.
+            if not has_movie:
+                raise HLSDownloadError("Missing HLS fMP4 movie initialization")
             if needs_data or size == header:
                 raise HLSDownloadError("Incomplete HLS fMP4 fragment")
             needs_data = True
-        elif kind == b"mdat" and needs_data and size > header:
-            needs_data = False
-            has_fragment = True
+        elif kind == b"mdat" and size > header:
+            has_payload = True
+            if needs_data:
+                needs_data = False
+                has_fragment = True
         pos += size
-    if segment.is_init and not has_movie:
+    if not has_movie:
         raise HLSDownloadError("Missing HLS fMP4 movie initialization")
-    if not segment.is_init and (needs_data or not has_fragment):
+    # A complete standalone (non-fragmented) MP4 may have mdat before moov.
+    standalone = not initialized and last and has_payload
+    if needs_data or (not segment.is_init and not (has_fragment or standalone)):
         raise HLSDownloadError("Missing HLS fMP4 media data")
     if to_eof is None or last:
         handle.write(data)
@@ -792,12 +803,8 @@ def download_hls_to_staged_part(
                             segment = all_segs[next_idx - len(pending_window)]
                             fut = pending_window.popleft()
                             seg_bytes = fut.result()
-                            if segment.is_init:
-                                fmp4 = seg_bytes[4:8] in _FMP4_BOX_TYPES
-                            elif (
-                                playlist.init_segment is not None and not fmp4
-                                and seg_bytes[4:8] in _FMP4_BOX_TYPES
-                            ):
+                            bmff = seg_bytes[4:8] in _FMP4_BOX_TYPES
+                            if bmff and not fmp4 and total_written:
                                 raise HLSDownloadError("Missing valid HLS fMP4 initialization map")
                             total_written += len(seg_bytes)
                             if total_written > max_bytes:
@@ -805,8 +812,12 @@ def download_hls_to_staged_part(
                                 raise SizeLimitExceededError(f"HLS stream exceeded {max_bytes} byte limit")
                             if len(head_sample) < 4096:
                                 head_sample += seg_bytes[: 4096 - len(head_sample)]
-                            if fmp4:
-                                _write_fmp4_part(handle, seg_bytes, segment=segment, last=segment is all_segs[-1])
+                            if fmp4 or bmff:
+                                _write_fmp4_part(
+                                    handle, seg_bytes, segment=segment,
+                                    initialized=fmp4, last=segment is all_segs[-1],
+                                )
+                                fmp4 = True
                             else:
                                 handle.write(seg_bytes)
                             if next_idx < len(all_segs) and not budget.cancel_event.is_set():
@@ -828,7 +839,7 @@ def download_hls_to_staged_part(
                 raise HLSDownloadError("Downloaded HLS stream is empty")
 
             detected_ext = _detect_assembled_hls_ext(
-                head_sample, meta, has_init_map=(playlist.init_segment is not None)
+                head_sample, meta, has_init_map=fmp4 or playlist.init_segment is not None
             )
             if hls_engine == "ffmpeg":
                 default_ext = "m4a" if detected_ext in ("m4a", "aac") else ("mp3" if detected_ext == "mp3" else "mp4")

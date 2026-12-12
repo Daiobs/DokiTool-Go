@@ -208,6 +208,26 @@ class HLSCompletenessTests(unittest.TestCase):
         self.assertEqual(self.download().read_bytes(), b"initreplacement")
         self.assertLess(self.hits.index("/b"), self.hits.index("/alt.m3u8"))
 
+    def test_unmapped_fragments_need_initialization_before_first_movie_fragment(self):
+        init = b"\x00\x00\x00\x0cftypisom\x00\x00\x00\x09moovx"
+        media = b"\x00\x00\x00\x09moofx\x00\x00\x00\x09mdaty"
+        playlist = b"#EXTM3U\n#EXTINF:1,\n#EXT-X-GAP\nskip\n#EXTINF:1,\na\n#EXTINF:1,\nb\n#EXT-X-ENDLIST\n"
+        self.bodies.update({"/main.m3u8": playlist, "/b": media})
+        for first in (media, init[:12] + media, media + init, init, b"bad",
+                      b"\x00\x00\x00\x0cfreemoov" + media, b"\x00\x00\x00\x08moov" + media):
+            with self.subTest(first=first):
+                self.bodies["/a"] = first
+                self.assert_rejected()
+                self.assertNotIn("/skip", self.hits)
+        self.bodies["/a"] = init + media
+        path = self.download()
+        self.assertEqual(path.read_bytes(), init + media * 2)
+        path.unlink()
+        # A standalone non-fragmented MP4 may keep its movie box at the end.
+        self.bodies["/main.m3u8"] = playlist.replace(b"#EXTINF:1,\nb\n", b"")
+        self.bodies["/a"] = init[:12] + media[9:] + init[12:]
+        self.assertEqual(self.download().read_bytes(), self.bodies["/a"])
+
     def test_interruption_after_staging_releases_budget_without_trying_another_route(self):
         budget = SharedByteBudget(100)
         lease = budget.open_lease(0)
@@ -271,7 +291,16 @@ class HLSCompletenessTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), complete[engine])
             path.unlink()
 
-        for name, data in (("/av1.m4s", open_mdat[:offset + 9]),
+        no_map = b"\n".join(line for line in original["/main.m3u8"].split(b"\n")
+                            if not line.startswith(b"#EXT-X-MAP:"))
+        self.assertNotEqual(no_map, original["/main.m3u8"])
+        self.bodies = {**original, "/main.m3u8": no_map, "/av0.m4s": original["/init.mp4"] + original["/av0.m4s"]}
+        for engine in ("builtin", "ffmpeg"):
+            path = self.download(engine)
+            self.assertEqual(path.read_bytes(), complete[engine])
+            path.unlink()
+
+        for name, data in (("/main.m3u8", no_map), ("/av1.m4s", open_mdat[:offset + 9]),
                            ("/init.mp4", b"not found"), ("/init.mp4", original["/av0.m4s"])):
             self.bodies = {**original, name: data}
             self.bodies.update({"/good" + k: v for k, v in original.items()})
