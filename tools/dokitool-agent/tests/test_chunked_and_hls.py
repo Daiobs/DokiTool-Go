@@ -322,9 +322,14 @@ class ChunkedAndHLSDownloaderTests(unittest.TestCase):
             )
 
         # 2. Live loopback VOD HLS server: fMP4 audio (#EXT-X-MAP + #EXT-X-BYTERANGE) & MPEG-TS
-        fmp4_init = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom"
-        fmp4_seg1 = b"SEG1_AUDIO_DATA_" * 32
-        fmp4_seg2 = b"SEG2_AUDIO_DATA_" * 32
+        # Exercise real top-level box lengths in this range fixture. The
+        # decoder-backed test in test_hls_completeness covers actual samples.
+        def box(kind, payload):
+            return (8 + len(payload)).to_bytes(4, "big") + kind + payload
+
+        fmp4_init = box(b"ftyp", b"M4A \x00\x00\x00\x00M4A isom") + box(b"moov", b"movie")
+        fmp4_seg1 = box(b"moof", b"1") + box(b"mdat", b"SEG1_AUDIO_DATA_" * 32)
+        fmp4_seg2 = box(b"moof", b"2") + box(b"mdat", b"SEG2_AUDIO_DATA_" * 32)
         fmp4_bundle = fmp4_init + fmp4_seg1 + fmp4_seg2
 
         ts_pkt1 = b"\x47" + b"\x11" * 187
