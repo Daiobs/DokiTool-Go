@@ -507,6 +507,19 @@ def _download_url_chunked_or_stream_locked(
     req_timeout = fetcher.timeout if timeout is None else timeout
     wait_for_googlevideo_readiness(url, deadline=deadline)
 
+    if safe_rec is not None:
+        # No-clobber publication links the final name before unlinking the
+        # part. A killed publisher can leave both names on the same inode.
+        # Detach under the resume lock before *any* stream or range write.
+        try:
+            part_stat = safe_part.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(part_stat.st_mode) and part_stat.st_nlink > 1:
+                safe_part.unlink()  # Fail closed if the alias cannot be removed.
+                _unlink_regular_quiet(safe_rec)
+
     if not resume and (
         clamped_conns <= 1
         or (

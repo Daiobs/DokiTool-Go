@@ -1053,6 +1053,27 @@ def _commit_staged_entries(
         raise
 
 
+class _BatchStaging:
+    """Keep one item's deterministic parts locked until publication or cleanup."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._locks = None
+
+    def hold(self, keys: list[str]) -> None:
+        if not keys:
+            return
+        if self._locks is not None:
+            raise RuntimeError("Release the previous batch staging locks before retrying")
+        self._locks = acquire_path_locks(self.root, keys)
+        self._locks.__enter__()
+
+    def release(self) -> None:
+        if self._locks is not None:
+            self._locks.__exit__(None, None, None)
+            self._locks = None
+
+
 def _download_variant_files(
     client: DokiToolClient, variant: dict[str, Any], preferred_source_id: str | None,
     root: Path, stem: str, *, explicit_filename: str | None, allow_ffmpeg: bool,
@@ -1062,9 +1083,10 @@ def _download_variant_files(
     min_chunked_bytes: int = DEFAULT_MIN_CHUNKED_BYTES, min_split_bytes: int = DEFAULT_MIN_SPLIT_BYTES,
     item: dict[str, Any] | None = None,
     attachments: list[Any] | None = None,
-    defer_commit: bool = False,
+    batch: _BatchStaging | None = None,
     byte_budget: Any | None = None,
 ) -> tuple[list[dict[str, Any]], bool, list[str]]:
+    defer_commit = batch is not None
     delivery = variant.get("delivery") or {}
     kind = delivery.get("kind")
     warnings: list[str] = []
@@ -1253,23 +1275,23 @@ def _download_variant_files(
             else:
                 warnings.append("Selected variant is video-only (has_audio=false) and was saved without audio.")
 
-        if defer_commit:
+        if batch is not None:
             file_resume_key = f"{resume_key_prefix}:file" if resume_key_prefix else None
             lock_keys: list[str] = []
             if resume and file_resume_key:
                 det_part, _ = build_resume_paths(root, stem, file_resume_key)
                 lock_keys.append(resume_lock_key(det_part))
-            with acquire_path_locks(root, lock_keys):
-                part_path, final_path, nbytes, expired, rec_path, transfer_stats = _download_routes_to_staged_part(
-                    client, urls, root, stem, variant.get("metadata"),
-                    explicit_filename=explicit_filename, max_bytes=max_media_bytes,
-                    connections=connections, resume=resume, resume_key=file_resume_key,
-                    keep_completed_record=bool(resume),
-                    known_size_bytes=known_size,
-                    min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
-                    byte_budget=byte_budget,
-                    _resume_lock_held=bool(lock_keys),
-                )
+            batch.hold(lock_keys)
+            part_path, final_path, nbytes, expired, rec_path, transfer_stats = _download_routes_to_staged_part(
+                client, urls, root, stem, variant.get("metadata"),
+                explicit_filename=explicit_filename, max_bytes=max_media_bytes,
+                connections=connections, resume=resume, resume_key=file_resume_key,
+                keep_completed_record=bool(resume),
+                known_size_bytes=known_size,
+                min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
+                byte_budget=byte_budget,
+                _resume_lock_held=bool(lock_keys),
+            )
             if expired:
                 return [], True, []
             entry = {
@@ -1323,7 +1345,11 @@ def _download_variant_files(
             for role, _urls, _res_meta in pair_resources:
                 det_part, _ = build_resume_paths(root, f"{pair_stem}_{role}", f"{resume_key_prefix}:pair:{role}")
                 pair_lock_keys.append(resume_lock_key(det_part))
-        with acquire_path_locks(root, pair_lock_keys):
+        # Single-item publication happens in this scope. A batch publishes
+        # later, after the shared byte budget has accepted the entire pair.
+        if batch is not None:
+            batch.hold(pair_lock_keys)
+        with acquire_path_locks(root, pair_lock_keys if batch is None else ()):
             deferred_returned = False
             force_unlink_pair = False
             try:
@@ -2096,6 +2122,7 @@ def download_media(
                     if remaining_bytes <= 0:
                         return idx, _budget_error_row(idx, cur_id), [], 0, []
                     staged_entries: list[dict[str, Any]] = []
+                    batch = _BatchStaging(root)
                     try:
                         variant, preferred_source_id = _select_variant(cur_item, None)
                         stem = _indexed_item_stem(item_data, cur_item, idx)
@@ -2120,11 +2147,12 @@ def download_media(
                             hls_engine=hls_engine,
                             min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
                             item=cur_item, attachments=item_data.get("attachments") or [],
-                            defer_commit=True, byte_budget=lease,
+                            batch=batch, byte_budget=lease,
                         )
                         if expired:
                             _cleanup_staged_entries(staged_entries)
                             staged_entries = []
+                            batch.release()
                             lease.release_all()
                             refreshed_env = client.refresh(item_data, fallback_url=share_url, item_resolve_url=cur_resolve_url)
                             item_data = refreshed_env["data"]
@@ -2148,7 +2176,7 @@ def download_media(
                                 hls_engine=hls_engine,
                                 min_chunked_bytes=min_chunked_bytes, min_split_bytes=min_split_bytes,
                                 item=cur_item, attachments=item_data.get("attachments") or [],
-                                defer_commit=True, byte_budget=lease,
+                                batch=batch, byte_budget=lease,
                             )
                             if still_expired or not staged_entries:
                                 raise DownloadError(
@@ -2190,6 +2218,7 @@ def download_media(
                         if auth_abort.is_set():
                             lease.release_all()
                             return idx, _budget_error_row(idx, cur_id), [], 0, []
+                        batch.release()
                         lease.release_all_and_wait()
                         if auth_abort.is_set():
                             return idx, _budget_error_row(idx, cur_id), [], 0, []
@@ -2221,6 +2250,8 @@ def download_media(
                             0,
                             [],
                         )
+                    finally:
+                        batch.release()
             finally:
                 lease.close()
 

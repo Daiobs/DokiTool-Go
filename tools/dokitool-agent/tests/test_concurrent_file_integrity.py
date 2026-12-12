@@ -20,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -104,6 +106,265 @@ def _spawn_agent_workers(script: str, args_list: list[list[str]]) -> list[subpro
         stdout, stderr = proc.communicate(timeout=30)
         results.append(subprocess.CompletedProcess(worker_args, proc.returncode, stdout, stderr))
     return results
+
+
+# The two processes use the real CLI, HTTP client, on-disk resume journal,
+# flock, byte budget and atomic publisher. Only pause at observable boundaries.
+_RESUME_CLI = r"""
+import fcntl, functools, os, socket, sys
+sys.path.insert(0, sys.argv[1])
+import cli, downloader
+from http_transport import SafeHTTPFetcher
+
+port, out, fd, role, kind = sys.argv[2:]
+channel = socket.socket(fileno=int(fd))
+channel.settimeout(12)
+fetcher = SafeHTTPFetcher(no_proxy=True, allowed_loopback_origin=("http", "127.0.0.1", int(port)))
+cli.DokiToolClient = functools.partial(cli.DokiToolClient, fetcher=fetcher)
+def barrier(signal):
+    channel.sendall(signal)
+    if channel.recv(1) != b"+":
+        raise RuntimeError("parent closed test channel")
+
+if role == "publisher":
+    publish = downloader._commit_atomic_file
+    def paused_publish(*args, **kwargs):
+        downloader._commit_atomic_file = publish
+        barrier(b"P")
+        return publish(*args, **kwargs)
+    downloader._commit_atomic_file = paused_publish
+elif role == "linked":
+    link = os.link
+    def pause_after_link(*args, **kwargs):
+        link(*args, **kwargs)
+        barrier(b"H")
+    os.link = pause_after_link
+elif role == "contender":
+    flock, open_fd = fcntl.flock, os.open
+    def observe_lock(*args):
+        try:
+            return flock(*args)
+        except BlockingIOError:
+            fcntl.flock = flock
+            barrier(b"L")
+            raise
+    def observe_truncate(path, flags, *args, **kwargs):
+        result = open_fd(path, flags, *args, **kwargs)
+        if flags & os.O_TRUNC and str(path).endswith(".part"):
+            os.open = open_fd
+            assert os.fstat(result).st_size == 0
+            barrier(b"T")
+        return result
+    fcntl.flock, os.open = observe_lock, observe_truncate
+
+args = ["download", "https://example.test/clip", "--api-base", "http://127.0.0.1:" + port,
+        "--client-parse", "off", "--no-proxy", "--allow-write", "--output-dir", out,
+        "--resume", "--connections", "1"]
+if role not in ("linked", "no-clobber"):
+    args.append("--overwrite")
+if kind != "single":
+    args.append("--all-items")
+raise SystemExit(cli.main(args))
+"""
+
+
+@unittest.skipIf(file_lock.fcntl is None, "requires POSIX flock and pass_fds")
+class BatchResumePublicationTests(unittest.TestCase):
+    payload = b"\x00\x00\x00\x18ftypisom" + bytes(range(256)) * 512
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.output = Path(tmp.name)
+        self.kind = "file"
+        self.short = False
+        self.expire_once = False
+        self.parse_count = 0
+        self.ranges = []
+        case = self
+
+        class Handler(_RangeTestHandler):
+            payload = case.payload
+
+            def do_GET(self):
+                if self.path.startswith("/api/parse?"):
+                    case.parse_count += 1
+                    def source(name):
+                        return {"kind": "file", "sources": [{"id": name, "url": case.origin + "/" + name + ".mp4"}]}
+                    delivery = source("main")
+                    if case.kind == "pair":
+                        delivery = {"kind": "pair", "resources": [
+                            {"role": role, "metadata": {"extension": "mp4"}, "delivery": source(role)}
+                            for role in ("video", "audio")
+                        ]}
+                    variant = {"id": "v1", "metadata": {"extension": "mp4"}, "delivery": delivery}
+                    item = {"id": "item", "type": "video", "state": "ready", "variants": [variant]}
+                    data = {"platform": "demo", "content_id": "clip", "items": [item]}
+                    body = json.dumps({"code": "OK", "schema_version": "1.0", "data": data}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                case.ranges.append(self.headers.get("Range"))
+                if case.expire_once:
+                    case.expire_once = False
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if not case.short:
+                    return super().do_GET()
+                # Ignore the range probe and interrupt a declared full response.
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(self.payload)))
+                self.end_headers()
+                self.wfile.write(self.payload[:128])
+                self.close_connection = True
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = str(server.server_port)
+        self.origin = f"http://127.0.0.1:{self.port}"
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+
+    def start_worker(self, role):
+        parent, child = socket.socketpair()
+        parent.settimeout(10)
+        self.addCleanup(parent.close)
+        with child:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", _RESUME_CLI, str(AGENT_DIR),
+                 self.port, str(self.output), str(child.fileno()), role, self.kind],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(child.fileno(),),
+                env={"PATH": os.defpath},
+            )
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+        self.addCleanup(cleanup)
+        return proc, parent
+
+    def successful(self, proc):
+        stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, stderr)
+        result = json.loads(stdout)
+        if self.kind != "single":
+            self.assertEqual(result["ok_count"], 1)
+            self.assertEqual(result["total_bytes"], sum(f["bytes"] for f in result["files"]))
+        return result["files"]
+
+    def verify_files(self, files):
+        self.assertEqual(len(files), 2 if self.kind == "pair" else 1)
+        for entry in files:
+            body = (self.output / entry["file"]).read_bytes()
+            self.assertEqual(entry["bytes"], len(self.payload))
+            self.assertEqual(len(body), len(self.payload))
+            self.assertEqual(hashlib.sha256(body).digest(), hashlib.sha256(self.payload).digest())
+
+    def race(self, kind, *, kill=False):
+        self.kind = kind
+        publisher, first = self.start_worker("publisher")
+        self.assertEqual(first.recv(1), b"P")
+        self.assertEqual(len(list(self.output.glob("*.record.json"))), {"single": 0, "file": 1, "pair": 2}[kind])
+        self.short = True
+        contender, second = self.start_worker("contender")
+        boundary = second.recv(1)
+        # L means the kernel refused the second lock. On the old implementation
+        # T comes first, with the shared part already truncated to zero bytes.
+        self.assertIn(boundary, (b"L", b"T"))
+        first.sendall(b"+")
+        files = self.successful(publisher)
+        if boundary == b"L":
+            second.sendall(b"+")
+            self.assertEqual(second.recv(1), b"T")
+        self.assertEqual(self.ranges[-1], "bytes=0-0")
+        if kill:
+            contender.kill()
+        else:
+            second.sendall(b"+")
+        out, err = contender.communicate(timeout=10)
+        self.assertEqual(contender.returncode, -signal.SIGKILL if kill else 1, out or err)
+        if not kill:
+            self.assertIn("Truncated download", err)
+            self.assertFalse(list(self.output.glob("*.lock")))
+        self.verify_files(files)
+        self.assertEqual(boundary, b"L", "real flock must contend before publication")
+
+    def test_batch_ignored_range_short_body(self):
+        self.race("file")
+
+    def test_pair_ignored_range_short_body(self):
+        self.race("pair")
+
+    def test_single_ignored_range_short_body(self):
+        self.race("single")
+
+    def test_batch_killed_after_truncate(self):
+        self.race("file", kill=True)
+
+    def test_killed_between_link_and_unlink_preserves_published_file_on_retry(self):
+        publisher, first = self.start_worker("linked")
+        self.assertEqual(first.recv(1), b"H")
+        target = self.output / "demo_clip_001_item.mp4"
+        part, = self.output.glob("*.part")
+        self.assertTrue(target.samefile(part))
+        self.assertEqual(target.read_bytes(), self.payload)
+        publisher.kill()
+        publisher.communicate(timeout=10)
+        self.assertEqual(publisher.returncode, -signal.SIGKILL)
+        self.short = True
+        retry, _ = self.start_worker("no-clobber")
+        out, err = retry.communicate(timeout=10)
+        self.assertEqual(retry.returncode, 1, out or err)
+        self.assertIn("Truncated download", err)
+        self.assertEqual(self.ranges[-1], "bytes=0-0")
+        self.verify_files([{"file": target.name, "bytes": len(self.payload)}])
+        self.assertEqual(list(self.output.iterdir()), [target])
+
+    def test_fresh_batch_and_no_clobber_failure_preserve_the_original(self):
+        first, _ = self.start_worker("normal")
+        files = self.successful(first)
+        self.verify_files(files)
+        target = self.output / files[0]["file"]
+        target.write_bytes(b"already present")
+        blocked, _ = self.start_worker("no-clobber")
+        out, err = blocked.communicate(timeout=10)
+        self.assertEqual(blocked.returncode, 1, out or err)
+        self.assertEqual(target.read_bytes(), b"already present")
+        self.assertFalse(list(self.output.glob("*.lock")))
+        retry, _ = self.start_worker("normal")
+        self.verify_files(self.successful(retry))
+        self.assertEqual(list(self.output.iterdir()), [target])
+
+    def test_refresh_releases_old_attempt_before_acquiring_the_same_resume_key(self):
+        self.expire_once = True
+        proc, _ = self.start_worker("normal")
+        files = self.successful(proc)
+        self.verify_files(files)
+        self.assertEqual(self.parse_count, 2)
+        self.assertEqual([p.name for p in self.output.iterdir()], [files[0]["file"]])
+
+    def test_resume_after_interrupted_publication(self):
+        publisher, first = self.start_worker("publisher")
+        self.assertEqual(first.recv(1), b"P")
+        publisher.kill()
+        publisher.communicate(timeout=10)
+        self.assertEqual(publisher.returncode, -signal.SIGKILL)
+        self.assertEqual(len(list(self.output.glob("*.record.json"))), 1)
+        self.ranges.clear()
+        resumed, _ = self.start_worker("resume")
+        files = self.successful(resumed)
+        self.verify_files(files)
+        self.assertEqual(self.ranges, ["bytes=0-0"])
+        self.assertEqual(files[0]["transfer"]["resumed_bytes"], len(self.payload))
+        self.assertEqual([p.name for p in self.output.iterdir()], [files[0]["file"]])
 
 
 class ConcurrentFileIntegrityTests(unittest.TestCase):
