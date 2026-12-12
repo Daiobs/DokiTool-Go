@@ -44,7 +44,8 @@ const (
 )
 
 var (
-	feedbackIDRe = regexp.MustCompile(`^fb_[0-9]{14}_[a-f0-9]{12}$`)
+	feedbackIDRe     = regexp.MustCompile(`^fb_[0-9]{14}_[a-f0-9]{12}$`)
+	feedbackDigestRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 	errFeedbackDisabled     = errors.New("feedback storage is disabled")
 	errFeedbackCapacityFull = errors.New("feedback storage capacity reached")
@@ -216,8 +217,16 @@ func isValidFeedbackID(id string) bool {
 	return feedbackIDRe.MatchString(id)
 }
 
-func isValidFeedbackScreenshotExt(ext string) bool {
-	return ext == "jpg" || ext == "png" || ext == "webp"
+func feedbackScreenshotMIME(ext string) string {
+	switch ext {
+	case "jpg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "webp":
+		return "image/webp"
+	}
+	return ""
 }
 
 func writeFileAtomic0600(dir, finalName string, data []byte) error {
@@ -281,13 +290,20 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, bool, error) {
 func decodeFeedbackRecord(raw []byte, expectedID string) (FeedbackRecord, time.Time, bool) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var rec FeedbackRecord
-	if err := dec.Decode(&rec); err != nil {
+	// Missing and null are not evidence that the attachment is an orphan.
+	var disk struct {
+		FeedbackRecord
+		HasScreenshot *bool           `json:"has_screenshot"`
+		Screenshot    json.RawMessage `json:"screenshot"`
+	}
+	if err := dec.Decode(&disk); err != nil || disk.HasScreenshot == nil {
 		return FeedbackRecord{}, time.Time{}, false
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return FeedbackRecord{}, time.Time{}, false
 	}
+	rec := disk.FeedbackRecord
+	rec.HasScreenshot = *disk.HasScreenshot
 	if rec.SchemaVersion != 1 || !isValidFeedbackID(rec.ID) {
 		return FeedbackRecord{}, time.Time{}, false
 	}
@@ -298,12 +314,19 @@ func decodeFeedbackRecord(raw []byte, expectedID string) (FeedbackRecord, time.T
 	if err != nil {
 		return FeedbackRecord{}, time.Time{}, false
 	}
+	if rec.HasScreenshot != (disk.Screenshot != nil) {
+		return FeedbackRecord{}, time.Time{}, false
+	}
 	if rec.HasScreenshot {
-		if rec.Screenshot == nil || !isValidFeedbackScreenshotExt(rec.Screenshot.Ext) {
+		var img FeedbackScreenshotMeta
+		meta := json.NewDecoder(bytes.NewReader(disk.Screenshot))
+		meta.DisallowUnknownFields()
+		if err := meta.Decode(&img); err != nil || !validFeedbackImageDimensions(img.Width, img.Height) ||
+			img.SizeBytes < 1 || img.SizeBytes > MaxFeedbackScreenshotBytes || !feedbackDigestRe.MatchString(img.SHA256) ||
+			img.MIMEType == "" || img.MIMEType != feedbackScreenshotMIME(img.Ext) {
 			return FeedbackRecord{}, time.Time{}, false
 		}
-	} else {
-		rec.Screenshot = nil
+		rec.Screenshot = &img
 	}
 	return rec, createdAt.UTC(), true
 }
@@ -380,7 +403,7 @@ func feedbackInventory(dir string, images bool) ([]os.FileInfo, error) {
 		name := file.Name()
 		if !feedbackTemp(name) {
 			id, ext, ok := strings.Cut(name, ".")
-			if !ok || !isValidFeedbackID(id) || (images && !isValidFeedbackScreenshotExt(ext)) || (!images && ext != "json") {
+			if !ok || !isValidFeedbackID(id) || (images && feedbackScreenshotMIME(ext) == "") || (!images && ext != "json") {
 				continue
 			}
 		}
@@ -409,17 +432,24 @@ func (s *FeedbackStore) pruneAndScanLocked(now time.Time) (feedbackScan, error) 
 	if err != nil {
 		return scan, err
 	}
-	if entries == nil {
-		for _, info := range images {
-			if !feedbackTemp(info.Name()) && info.Mode().IsRegular() {
-				return scan, errFeedbackInventory
-			}
+	available := make(map[string]map[string]bool)
+	for _, info := range images {
+		if feedbackTemp(info.Name()) || !info.Mode().IsRegular() {
+			continue
 		}
+		if entries == nil {
+			return scan, errFeedbackInventory
+		}
+		id, ext, _ := strings.Cut(info.Name(), ".")
+		if available[id] == nil {
+			available[id] = make(map[string]bool)
+		}
+		available[id][ext] = true
 	}
 	// An unreadable or malformed entry is unknown, not proof of an orphan.
 	// Keep all managed image extensions for its ID until we can verify it.
 	unknown := make(map[string]bool)
-	expected := make(map[string]int)
+	expected := make(map[string]bool)
 	for _, info := range entries {
 		name := info.Name()
 		if feedbackTemp(name) {
@@ -429,20 +459,27 @@ func (s *FeedbackStore) pruneAndScanLocked(now time.Time) (feedbackScan, error) 
 		id, _, _ := strings.Cut(name, ".")
 		raw, exists, readErr := readBoundedRegularFile(filepath.Join(s.entriesDir(), name), maxFeedbackEntryJSONBytes)
 		rec, createdAt, ok := decodeFeedbackRecord(raw, id)
-		if readErr != nil || !exists || !ok {
+		expired := ok && s.isExpired(createdAt, now)
+		// An alternate format alone cannot prove an orphan. Keep it until
+		// the metadata is repaired or this verified record expires.
+		conflict := ok && !expired && rec.HasScreenshot && available[id] != nil && !available[id][rec.Screenshot.Ext]
+		if readErr != nil || !exists || !ok || conflict {
 			unknown[id] = true
 			scan.unverified++
 			scan.account(s.entriesDir(), info, false)
 			continue
 		}
-		expired := s.isExpired(createdAt, now)
 		scan.account(s.entriesDir(), info, expired)
 		if expired {
 			continue
 		}
 		if rec.HasScreenshot {
-			expected[id+"."+rec.Screenshot.Ext] = len(scan.active)
-			rec.HasScreenshot = false
+			if available[id][rec.Screenshot.Ext] {
+				expected[id+"."+rec.Screenshot.Ext] = true
+			} else {
+				rec.HasScreenshot = false
+				rec.Screenshot = nil
+			}
 		}
 		scan.active = append(scan.active, scannedFeedbackEntry{record: rec, createdAt: createdAt})
 	}
@@ -454,16 +491,7 @@ func (s *FeedbackStore) pruneAndScanLocked(now time.Time) (feedbackScan, error) 
 			continue
 		}
 		id, _, _ := strings.Cut(name, ".")
-		idx, wanted := expected[name]
-		if wanted && info.Mode().IsRegular() {
-			scan.active[idx].record.HasScreenshot = true
-		}
-		scan.account(s.imagesDir(), info, !wanted && !unknown[id])
-	}
-	for i := range scan.active {
-		if !scan.active[i].record.HasScreenshot {
-			scan.active[i].record.Screenshot = nil
-		}
+		scan.account(s.imagesDir(), info, !expected[name] && !unknown[id])
 	}
 	sort.Slice(scan.active, func(i, j int) bool {
 		a, b := scan.active[i], scan.active[j]
@@ -693,7 +721,7 @@ func (s *FeedbackStore) ReadScreenshot(id string) ([]byte, string, string, error
 		s.logCleanup(scan.warning())
 		return nil, "", "", errFeedbackNotFound
 	}
-	if !rec.HasScreenshot || rec.Screenshot == nil || !isValidFeedbackScreenshotExt(rec.Screenshot.Ext) {
+	if !rec.HasScreenshot || rec.Screenshot == nil {
 		return nil, "", "", errFeedbackNotFound
 	}
 
@@ -703,12 +731,5 @@ func (s *FeedbackStore) ReadScreenshot(id string) ([]byte, string, string, error
 		return nil, "", "", errFeedbackNotFound
 	}
 
-	mimeType := "image/jpeg"
-	switch rec.Screenshot.Ext {
-	case "png":
-		mimeType = "image/png"
-	case "webp":
-		mimeType = "image/webp"
-	}
-	return imgBytes, mimeType, rec.Screenshot.Ext, nil
+	return imgBytes, feedbackScreenshotMIME(rec.Screenshot.Ext), rec.Screenshot.Ext, nil
 }

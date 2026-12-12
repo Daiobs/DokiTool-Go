@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -57,8 +58,11 @@ func saveFeedbackFixture(t *testing.T, store *FeedbackStore) (FeedbackRecord, []
 }
 
 func TestFeedbackUncertainMetadataProtectsAttachment(t *testing.T) {
-	for _, fault := range []string{"unreadable", "malformed"} {
-		for _, first := range []string{"list", "save", "prune", "read"} {
+	for _, fault := range []string{
+		"unreadable", "malformed", "missing-flag", "null-flag", "false-flag",
+		"null-metadata", "wrong-ext", "mismatched-file", "missing-digest",
+	} {
+		for _, first := range []string{"list", "save", "prune", "read", "startup"} {
 			t.Run(fault+"/"+first, func(t *testing.T) {
 				store := NewFeedbackStore(t.TempDir(), nil, nil)
 				rec, raw, image := saveFeedbackFixture(t, store)
@@ -75,10 +79,40 @@ func TestFeedbackUncertainMetadataProtectsAttachment(t *testing.T) {
 					_, err := os.ReadFile(meta)
 					requireFeedbackPermissionDenied(t, err)
 				} else {
-					if err := os.WriteFile(meta, []byte("{"), 0600); err != nil {
+					damaged := []byte("{")
+					if fault != "malformed" {
+						var fields map[string]any
+						if err := json.Unmarshal(raw, &fields); err != nil {
+							t.Fatal(err)
+						}
+						switch fault {
+						case "missing-flag":
+							delete(fields, "has_screenshot")
+						case "null-flag":
+							fields["has_screenshot"] = nil
+						case "false-flag":
+							fields["has_screenshot"] = false
+						case "null-metadata":
+							fields["has_screenshot"] = false
+							fields["screenshot"] = nil
+						case "wrong-ext":
+							fields["screenshot"].(map[string]any)["ext"] = "jpg"
+						case "mismatched-file":
+							img := fields["screenshot"].(map[string]any)
+							img["ext"], img["mime_type"] = "jpg", "image/jpeg"
+						case "missing-digest":
+							delete(fields["screenshot"].(map[string]any), "sha256")
+						}
+						var err error
+						damaged, err = json.Marshal(fields)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := os.WriteFile(meta, damaged, 0600); err != nil {
 						t.Fatal(err)
 					}
-					size = 1
+					size = len(damaged)
 					restore = func() {
 						if err := os.WriteFile(meta, raw, 0600); err != nil {
 							t.Fatal(err)
@@ -86,6 +120,9 @@ func TestFeedbackUncertainMetadataProtectsAttachment(t *testing.T) {
 					}
 				}
 				switch first {
+				case "startup":
+					stop := store.StartPeriodicCleanup(t.Context(), time.Hour)
+					stop()
 				case "list":
 					if _, err := store.List(10); err != nil {
 						t.Fatal(err)
@@ -125,6 +162,26 @@ func TestFeedbackUncertainMetadataProtectsAttachment(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFeedbackMismatchedFileDoesNotExtendVerifiedRetention(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := NewFeedbackStore(t.TempDir(), func() time.Time { return now }, nil)
+	rec, _, _ := saveFeedbackFixture(t, store)
+	if err := os.Rename(filepath.Join(store.imagesDir(), rec.ID+".png"), filepath.Join(store.imagesDir(), rec.ID+".jpg")); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(DefaultFeedbackRetention)
+	if err := store.PruneExpired(); err == nil {
+		t.Fatal("expected conflicting file to be protected at the retention boundary")
+	}
+	now = now.Add(time.Second)
+	if err := store.PruneExpired(); err != nil {
+		t.Fatal(err)
+	}
+	if inbox, err := store.List(10); err != nil || inbox.Total != 0 || inbox.UsedBytes != 0 {
+		t.Fatalf("expired file still retained: bytes=%d err=%v", inbox.UsedBytes, err)
 	}
 }
 
