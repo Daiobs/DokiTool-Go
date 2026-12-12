@@ -49,6 +49,7 @@ var (
 	errFeedbackDisabled     = errors.New("feedback storage is disabled")
 	errFeedbackCapacityFull = errors.New("feedback storage capacity reached")
 	errFeedbackNotFound     = errors.New("feedback record not found")
+	errFeedbackInventory    = errors.New("feedback file inventory unavailable")
 	errFeedbackSymlink      = errors.New("feedback path must not be a symlink")
 )
 
@@ -166,28 +167,28 @@ func (s *FeedbackStore) disabledInboxResponse() FeedbackInboxResponse {
 	}
 }
 
-func ensureSafeFeedbackDir(path string) error {
+func checkFeedbackDir(path string) error {
 	info, err := os.Lstat(path)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return errFeedbackSymlink
-		}
-		return nil
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return err
-	}
-	info, err = os.Lstat(path)
 	if err != nil {
-		return err
+		return errFeedbackInventory
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if !info.IsDir() {
 		return errFeedbackSymlink
 	}
 	return nil
+}
+
+func ensureSafeFeedbackDir(path string) error {
+	if err := checkFeedbackDir(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return errFeedbackInventory
+	}
+	return checkFeedbackDir(path)
 }
 
 func (s *FeedbackStore) ensureDirsLocked() error {
@@ -315,109 +316,163 @@ func (s *FeedbackStore) isExpired(createdAt, now time.Time) bool {
 }
 
 type scannedFeedbackEntry struct {
-	record     FeedbackRecord
-	createdAt  time.Time
-	totalBytes int64
+	record    FeedbackRecord
+	createdAt time.Time
 }
 
-// pruneAndScanLocked removes expired (> retention) records, stale temp files, and
-// orphaned screenshots, and returns all valid active records plus aggregate disk bytes.
-func (s *FeedbackStore) pruneAndScanLocked(now time.Time) ([]scannedFeedbackEntry, int64, error) {
-	entriesDir := s.entriesDir()
-	imagesDir := s.imagesDir()
+type feedbackScan struct {
+	active         []scannedFeedbackEntry
+	usedBytes      int64
+	unverified     int
+	deleteFailures int
+}
 
-	dirEntries, err := os.ReadDir(entriesDir)
-	if err != nil {
+func (scan *feedbackScan) warning() error {
+	if scan.unverified == 0 && scan.deleteFailures == 0 {
+		return nil
+	}
+	return fmt.Errorf("feedback cleanup incomplete: unverified=%d delete_failures=%d", scan.unverified, scan.deleteFailures)
+}
+
+func (s *FeedbackStore) logCleanup(err error) {
+	if err != nil && s.logf != nil {
+		s.logf("dokitool: %v", err)
+	}
+}
+
+func (scan *feedbackScan) remove(path string) bool {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		scan.deleteFailures++
+		return false
+	}
+	return true
+}
+
+// Charge the post-sweep logical file size, including failed deletions. Never
+// use the screenshot byte count claimed by a JSON record for admission.
+func (scan *feedbackScan) account(dir string, info os.FileInfo, discard bool) {
+	if !info.Mode().IsRegular() || (discard && scan.remove(filepath.Join(dir, info.Name()))) {
+		return
+	}
+	scan.usedBytes += info.Size()
+}
+
+func feedbackTemp(name string) bool {
+	return strings.HasPrefix(name, ".dokitool-fb-") && strings.HasSuffix(name, ".tmp")
+}
+
+// Establish both inventories before removing anything. A partial directory
+// listing or an unknown file size cannot justify deletion or new admission.
+func feedbackInventory(dir string, images bool) ([]os.FileInfo, error) {
+	if err := checkFeedbackDir(dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, 0, nil
+			return nil, nil
 		}
-		return nil, 0, err
+		return nil, err
 	}
-
-	active := make([]scannedFeedbackEntry, 0, len(dirEntries))
-	activeImages := make(map[string]bool, len(dirEntries))
-	var totalBytes int64
-
-	for _, de := range dirEntries {
-		name := de.Name()
-		fullPath := filepath.Join(entriesDir, name)
-		if strings.HasPrefix(name, ".dokitool-fb-") && strings.HasSuffix(name, ".tmp") {
-			if info, statErr := de.Info(); statErr == nil && now.Sub(info.ModTime()) > staleTempFileAge {
-				_ = os.Remove(fullPath)
-			}
-			continue
-		}
-		if !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(name, ".json")
-		if !isValidFeedbackID(id) {
-			continue
-		}
-		raw, exists, readErr := readBoundedRegularFile(fullPath, maxFeedbackEntryJSONBytes)
-		if !exists || readErr != nil {
-			continue
-		}
-		rec, createdAt, ok := decodeFeedbackRecord(raw, id)
-		if !ok {
-			continue
-		}
-		if s.isExpired(createdAt, now) {
-			_ = os.Remove(fullPath)
-			if rec.HasScreenshot && rec.Screenshot != nil && isValidFeedbackScreenshotExt(rec.Screenshot.Ext) {
-				_ = os.Remove(filepath.Join(imagesDir, rec.ID+"."+rec.Screenshot.Ext))
-			}
-			continue
-		}
-		entryBytes := int64(len(raw))
-		if rec.HasScreenshot && rec.Screenshot != nil {
-			imgName := rec.ID + "." + rec.Screenshot.Ext
-			imgPath := filepath.Join(imagesDir, imgName)
-			if linfo, lerr := os.Lstat(imgPath); lerr == nil && linfo.Mode()&os.ModeSymlink == 0 && linfo.Mode().IsRegular() {
-				entryBytes += linfo.Size()
-				activeImages[imgName] = true
-			} else {
-				rec.HasScreenshot = false
-				rec.Screenshot = nil
-			}
-		}
-		totalBytes += entryBytes
-		active = append(active, scannedFeedbackEntry{
-			record:     rec,
-			createdAt:  createdAt,
-			totalBytes: entryBytes,
-		})
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, errFeedbackInventory
 	}
-
-	// Sweep orphaned screenshots and stale temp files in imagesDir.
-	if imgEntries, imgErr := os.ReadDir(imagesDir); imgErr == nil {
-		for _, de := range imgEntries {
-			name := de.Name()
-			fullPath := filepath.Join(imagesDir, name)
-			if strings.HasPrefix(name, ".dokitool-fb-") && strings.HasSuffix(name, ".tmp") {
-				if info, statErr := de.Info(); statErr == nil && now.Sub(info.ModTime()) > staleTempFileAge {
-					_ = os.Remove(fullPath)
-				}
+	// A present, empty directory is different from a missing directory.
+	out := make([]os.FileInfo, 0, len(files))
+	for _, file := range files {
+		name := file.Name()
+		if !feedbackTemp(name) {
+			id, ext, ok := strings.Cut(name, ".")
+			if !ok || !isValidFeedbackID(id) || (images && !isValidFeedbackScreenshotExt(ext)) || (!images && ext != "json") {
 				continue
 			}
-			if !activeImages[name] {
-				// Only remove files matching our strict ID.<ext> namespace.
-				dot := strings.LastIndexByte(name, '.')
-				if dot > 0 && isValidFeedbackID(name[:dot]) && isValidFeedbackScreenshotExt(name[dot+1:]) {
-					_ = os.Remove(fullPath)
-				}
+		}
+		info, err := file.Info()
+		if err != nil {
+			return nil, errFeedbackInventory
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+func (s *FeedbackStore) pruneAndScanLocked(now time.Time) (feedbackScan, error) {
+	var scan feedbackScan
+	if err := checkFeedbackDir(s.dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return scan, nil
+		}
+		return scan, err
+	}
+	entries, err := feedbackInventory(s.entriesDir(), false)
+	if err != nil {
+		return scan, err
+	}
+	images, err := feedbackInventory(s.imagesDir(), true)
+	if err != nil {
+		return scan, err
+	}
+	if entries == nil {
+		for _, info := range images {
+			if !feedbackTemp(info.Name()) && info.Mode().IsRegular() {
+				return scan, errFeedbackInventory
 			}
 		}
 	}
-
-	sort.Slice(active, func(i, j int) bool {
-		if !active[i].createdAt.Equal(active[j].createdAt) {
-			return active[i].createdAt.After(active[j].createdAt)
+	// An unreadable or malformed entry is unknown, not proof of an orphan.
+	// Keep all managed image extensions for its ID until we can verify it.
+	unknown := make(map[string]bool)
+	expected := make(map[string]int)
+	for _, info := range entries {
+		name := info.Name()
+		if feedbackTemp(name) {
+			scan.account(s.entriesDir(), info, now.Sub(info.ModTime()) > staleTempFileAge)
+			continue
 		}
-		return active[i].record.ID > active[j].record.ID
-	})
+		id, _, _ := strings.Cut(name, ".")
+		raw, exists, readErr := readBoundedRegularFile(filepath.Join(s.entriesDir(), name), maxFeedbackEntryJSONBytes)
+		rec, createdAt, ok := decodeFeedbackRecord(raw, id)
+		if readErr != nil || !exists || !ok {
+			unknown[id] = true
+			scan.unverified++
+			scan.account(s.entriesDir(), info, false)
+			continue
+		}
+		expired := s.isExpired(createdAt, now)
+		scan.account(s.entriesDir(), info, expired)
+		if expired {
+			continue
+		}
+		if rec.HasScreenshot {
+			expected[id+"."+rec.Screenshot.Ext] = len(scan.active)
+			rec.HasScreenshot = false
+		}
+		scan.active = append(scan.active, scannedFeedbackEntry{record: rec, createdAt: createdAt})
+	}
 
-	return active, totalBytes, nil
+	for _, info := range images {
+		name := info.Name()
+		if feedbackTemp(name) {
+			scan.account(s.imagesDir(), info, now.Sub(info.ModTime()) > staleTempFileAge)
+			continue
+		}
+		id, _, _ := strings.Cut(name, ".")
+		idx, wanted := expected[name]
+		if wanted && info.Mode().IsRegular() {
+			scan.active[idx].record.HasScreenshot = true
+		}
+		scan.account(s.imagesDir(), info, !wanted && !unknown[id])
+	}
+	for i := range scan.active {
+		if !scan.active[i].record.HasScreenshot {
+			scan.active[i].record.Screenshot = nil
+		}
+	}
+	sort.Slice(scan.active, func(i, j int) bool {
+		a, b := scan.active[i], scan.active[j]
+		if !a.createdAt.Equal(b.createdAt) {
+			return a.createdAt.After(b.createdAt)
+		}
+		return a.record.ID > b.record.ID
+	})
+	return scan, nil
 }
 
 // PruneExpired runs an immediate retention sweep (used on startup, periodic ticker, and tests).
@@ -427,16 +482,11 @@ func (s *FeedbackStore) PruneExpired() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if info, err := os.Lstat(s.dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	scan, err := s.pruneAndScanLocked(s.now().UTC())
+	if err != nil {
 		return err
-	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return errFeedbackSymlink
 	}
-	_, _, err := s.pruneAndScanLocked(s.now().UTC())
-	return err
+	return scan.warning()
 }
 
 // StartPeriodicCleanup runs an initial non-blocking startup prune and schedules periodic
@@ -449,7 +499,7 @@ func (s *FeedbackStore) StartPeriodicCleanup(ctx context.Context, interval time.
 		interval = DefaultFeedbackPruneInterval
 	}
 	if err := s.PruneExpired(); err != nil && s.logf != nil {
-		s.logf("dokitool: initial feedback cleanup skipped: %v", err)
+		s.logf("dokitool: initial feedback cleanup warning: %v", err)
 	}
 	ticker := time.NewTicker(interval)
 	stopCh := make(chan struct{})
@@ -488,15 +538,13 @@ func (s *FeedbackStore) Save(sub FeedbackSubmission) (FeedbackRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.ensureDirsLocked(); err != nil {
-		return FeedbackRecord{}, err
-	}
-
 	now := s.now().UTC()
-	active, usedBytes, err := s.pruneAndScanLocked(now)
+	scan, err := s.pruneAndScanLocked(now)
 	if err != nil {
+		s.logCleanup(err)
 		return FeedbackRecord{}, err
 	}
+	s.logCleanup(scan.warning())
 
 	id, err := generateFeedbackID(now)
 	if err != nil {
@@ -532,8 +580,11 @@ func (s *FeedbackStore) Save(sub FeedbackSubmission) (FeedbackRecord, error) {
 		return FeedbackRecord{}, errors.New("failed to encode feedback record")
 	}
 	neededBytes := int64(len(encoded)) + imgBytes
-	if (s.maxItems > 0 && len(active) >= s.maxItems) || (s.maxBytes > 0 && usedBytes+neededBytes > s.maxBytes) {
+	if (s.maxItems > 0 && len(scan.active)+scan.unverified >= s.maxItems) || (s.maxBytes > 0 && neededBytes > s.maxBytes-scan.usedBytes) {
 		return FeedbackRecord{}, errFeedbackCapacityFull
+	}
+	if err := s.ensureDirsLocked(); err != nil {
+		return FeedbackRecord{}, err
 	}
 
 	var committedImagePath string
@@ -546,7 +597,8 @@ func (s *FeedbackStore) Save(sub FeedbackSubmission) (FeedbackRecord, error) {
 	}
 	if err := writeFileAtomic0600(s.entriesDir(), rec.ID+".json", encoded); err != nil {
 		if committedImagePath != "" {
-			_ = os.Remove(committedImagePath)
+			scan.remove(committedImagePath)
+			s.logCleanup(scan.warning())
 		}
 		return FeedbackRecord{}, err
 	}
@@ -569,22 +621,13 @@ func (s *FeedbackStore) List(limit int) (FeedbackInboxResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if info, err := os.Lstat(s.dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			resp := s.disabledInboxResponse()
-			resp.Enabled = true
-			return resp, nil
-		}
-		return FeedbackInboxResponse{}, err
-	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return FeedbackInboxResponse{}, errFeedbackSymlink
-	}
-
-	active, usedBytes, err := s.pruneAndScanLocked(s.now().UTC())
+	scan, err := s.pruneAndScanLocked(s.now().UTC())
 	if err != nil {
+		s.logCleanup(err)
 		return FeedbackInboxResponse{}, err
 	}
-
+	s.logCleanup(scan.warning())
+	active := scan.active
 	withScreenshot := 0
 	for _, item := range active {
 		if item.record.HasScreenshot {
@@ -606,7 +649,7 @@ func (s *FeedbackStore) List(limit int) (FeedbackInboxResponse, error) {
 		RetentionDays:  s.retentionDays,
 		Total:          len(active),
 		WithScreenshot: withScreenshot,
-		UsedBytes:      usedBytes,
+		UsedBytes:      scan.usedBytes,
 		MaxBytes:       s.maxBytes,
 		MaxItems:       s.maxItems,
 		Items:          items,
@@ -626,13 +669,10 @@ func (s *FeedbackStore) ReadScreenshot(id string) ([]byte, string, string, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if info, err := os.Lstat(s.dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	for _, dir := range []string{s.dir, s.entriesDir(), s.imagesDir()} {
+		if err := checkFeedbackDir(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, "", "", errFeedbackNotFound
 		}
-		return nil, "", "", err
-	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, "", "", errFeedbackSymlink
 	}
 
 	entryPath := filepath.Join(s.entriesDir(), id+".json")
@@ -645,10 +685,12 @@ func (s *FeedbackStore) ReadScreenshot(id string) ([]byte, string, string, error
 		return nil, "", "", errFeedbackNotFound
 	}
 	if s.isExpired(createdAt, s.now().UTC()) {
-		_ = os.Remove(entryPath)
-		if rec.HasScreenshot && rec.Screenshot != nil && isValidFeedbackScreenshotExt(rec.Screenshot.Ext) {
-			_ = os.Remove(filepath.Join(s.imagesDir(), id+"."+rec.Screenshot.Ext))
+		var scan feedbackScan
+		scan.remove(entryPath)
+		if rec.HasScreenshot {
+			scan.remove(filepath.Join(s.imagesDir(), id+"."+rec.Screenshot.Ext))
 		}
+		s.logCleanup(scan.warning())
 		return nil, "", "", errFeedbackNotFound
 	}
 	if !rec.HasScreenshot || rec.Screenshot == nil || !isValidFeedbackScreenshotExt(rec.Screenshot.Ext) {
