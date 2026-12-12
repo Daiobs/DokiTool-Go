@@ -187,6 +187,141 @@ class HLSCompletenessTests(unittest.TestCase):
         self.bodies["/b"] = index(0, len(other), [len(media)]) + other + media
         self.assertTrue(self.download().read_bytes().endswith(self.bodies["/b"]))
 
+    def test_fragment_runs_respect_each_mdat_and_known_sample_sizes(self):
+        def u32(n):
+            return n.to_bytes(4, "big")
+
+        def box(kind, body):
+            return u32(8 + len(body)) + kind + body
+
+        def fragment(first, second, *, default=2, count=2, flags=0):
+            def moof(start):
+                # First run overrides tfhd. The second track has two runs,
+                # the last continuing without an offset or per-sample fields.
+                video = box(b"tfhd", u32(0x020010) + u32(1) + u32(99))
+                video += box(b"trun", u32(0x201) + u32(1) + u32(start) + u32(3))
+                header = (u32(0x020000) + u32(2) if default is None else
+                          u32(0x020010) + u32(2) + u32(default))
+                audio = box(b"tfhd", header)
+                audio += box(b"trun", u32(0x201) + u32(1) + u32(start + 3 + 8) + u32(1))
+                audio += box(b"trun", u32(flags) + u32(count))
+                return box(b"moof", box(b"traf", video) + box(b"traf", audio))
+
+            return moof(len(moof(0)) + 8) + box(b"mdat", first) + bytes(4) + b"mdat" + second
+
+        self.bodies["/init.mp4"] = box(b"moov", b"x")
+        self.lengths = {"/a": None, "/b": None}
+        good = fragment(b"abc", b"defgh")
+        self.bodies["/a"] = good
+        for body in (good, fragment(b"abc", b"defgh!"), fragment(b"abc", b"de", default=None)):
+            self.bodies["/b"] = body
+            self.download().unlink()
+        for body in (good[:-1], fragment(b"ab", b"cdefgh"), fragment(b"abc", b"d", count=0xffffffff),
+                     fragment(b"abc", b"defgh", flags=0x200)):
+            with self.subTest(size=len(body)):
+                self.bodies["/b"] = body
+                self.assert_rejected()
+
+        # Only a matching, unambiguous trex supplies a missing size.
+        def trex(track, size):
+            return box(b"trex", u32(0) + u32(track) + bytes(8) + u32(size) + bytes(4))
+
+        def movie(entries):
+            return box(b"moov", box(b"mvex", entries))
+
+        self.bodies["/b"] = fragment(b"abc", b"defg", default=None)
+        for entries in (trex(1, 99), trex(2, 0), trex(2, 1) + trex(2, 3)):
+            self.bodies["/init.mp4"] = movie(entries)
+            self.download().unlink()
+        self.bodies["/init.mp4"] = movie(trex(2, 2))
+        self.assert_rejected()
+        self.routes.append("/good/main.m3u8")
+        self.bodies.update({"/good" + k: v for k, v in self.bodies.items()})
+        self.bodies["/good/init.mp4"] = movie(trex(2, 1))
+        self.download().unlink()
+        self.assertIn("/good/b", self.hits)
+
+    def test_absolute_base_in_a_range_uses_file_coordinates_and_signed_offsets(self):
+        def box(kind, payload):
+            return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+        init = box(b"moov", b"x")
+        self.bodies["/init.mp4"] = init
+
+        def fragment(base):
+            header = box(b"tfhd", bytes.fromhex("00000011 00000001") + base.to_bytes(8, "big") +
+                         (3).to_bytes(4, "big"))
+            run = box(b"trun", bytes.fromhex("00000001 00000001 fffffffe"))
+            return box(b"moof", box(b"traf", header + run)) + bytes(4) + b"mdat" + b"abc"
+
+        media = fragment(len(init) + len(fragment(0)) - 3 + 2)
+        self.bodies["/file"] = init + media
+        for length in (len(media), len(media) - 1):
+            self.bodies["/main.m3u8"] = (
+                self.header + f"#EXTINF:1,\n#EXT-X-BYTERANGE:{length}@{len(init)}\nfile\n" + self.end
+            ).encode()
+            if length == len(media):
+                self.assertEqual(self.download().read_bytes(), init + media)
+            else:
+                self.assert_rejected()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
+    def test_unindexed_open_mdat_checks_both_tracks_before_publication(self):
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=3",
+            "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=3",
+            "-c:v", "libx264", "-bf", "0", "-g", "10", "-sc_threshold", "0", "-threads", "1",
+            "-c:a", "aac", "-b:a", "64k", "-f", "hls", "-hls_time", "1", "-hls_segment_type", "fmp4",
+            "-hls_segment_filename", "av%d.m4s", "main.m3u8",
+        ], cwd=self.root, check=True, timeout=30)
+        original = {"/" + p.name: p.read_bytes() for p in self.root.iterdir() if p.is_file()}
+        key = "/av1.m4s"
+        middle = original[key]
+        pos = 0
+        parts = []
+        while pos < len(middle):
+            size = int.from_bytes(middle[pos:pos + 4], "big")
+            self.assertTrue(8 <= size <= len(middle) - pos)
+            kind = middle[pos + 4:pos + 8]
+            if kind != b"sidx":
+                parts.append(middle[pos:pos + size])
+            pos += size
+        self.assertEqual(parts[-1][4:8], b"mdat")
+        self.assertGreaterEqual(b"".join(parts[:-1]).count(b"traf"), 2)
+        original[key] = b"".join(parts[:-1]) + bytes(4) + parts[-1][4:]
+        self.lengths = {key: None, "/good" + key: None}
+        for engine in ("builtin", "ffmpeg"):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                output = Path(tmp)
+                self.bodies = {**original, **{"/good" + k: v for k, v in original.items()}}
+                self.routes = ["/main.m3u8", "/good/main.m3u8"]
+                self.hits.clear()
+                path = self.download(engine, output)
+                self.assertNotIn(self.routes[1], self.hits)
+                control = path.read_bytes()
+                subprocess.run([
+                    "ffmpeg", "-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file",
+                    "-i", str(path), "-map", "0:v", "-map", "0:a", "-f", "null", "-",
+                ], check=True, timeout=20)
+                self.bodies[key] = original[key][:-1]
+                self.routes = ["/main.m3u8"]
+                self.assert_rejected(engine)
+                with self.assertRaises(DownloadError):
+                    download_media(
+                        self.client, "https://example.test/clip", output, allow_write=True,
+                        filename=path.name, overwrite=True, hls_engine=engine, allow_ffmpeg=engine == "ffmpeg",
+                    )
+                self.assertEqual(list(output.iterdir()), [path])
+                self.assertEqual(path.read_bytes(), control)
+                path.unlink()
+                self.hits.clear()
+                self.routes.append("/good/main.m3u8")
+                path = self.download(engine, output)
+                self.assertLess(self.hits.index(key), self.hits.index(self.routes[1]))
+                self.assertIn("/good" + key, self.hits)
+                self.assertEqual(path.read_bytes(), control)
+                path.unlink()
+
     def test_media_identifies_bad_map_but_transport_stream_map_still_works(self):
         segment = b"\x00\x00\x00\x09moofx\x00\x00\x00\x09mdaty"
         for prefix in (b"", b"\x00\x00\x00\x08free", b"\x00\x00\x00\x08skip"):

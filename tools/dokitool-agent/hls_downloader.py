@@ -33,7 +33,7 @@ import secrets
 import shutil
 import subprocess
 import threading
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import urllib.error
 import urllib.parse
 
@@ -421,18 +421,10 @@ def _check_sidx_extent(data: bytes, start: int, end: int) -> None:
             raise HLSDownloadError("Truncated HLS fMP4 indexed media")
 
 
-def _write_fmp4_part(
-    handle: Any, data: bytes, *, segment: HLSSegment, initialized: bool, last: bool,
-) -> None:
-    """Validate top-level box boundaries and preserve each fragment's original EOF."""
-    pos = 0
-    to_eof: int | None = None
-    has_movie = initialized
-    has_payload = False
-    needs_data = False
-    has_fragment = False
-    while pos < len(data):
-        remaining = len(data) - pos
+def _fmp4_boxes(data: bytes, pos: int, end: int) -> Iterator[tuple[bytes, int, int, int]]:
+    """Yield kind, box start, payload start and exclusive end, bounded by the parent."""
+    while pos < end:
+        remaining = end - pos
         if remaining < 8:
             raise HLSDownloadError("Incomplete HLS fMP4 box header")
         size = int.from_bytes(data[pos:pos + 4], "big")
@@ -442,36 +434,169 @@ def _write_fmp4_part(
             header = 16
             size = int.from_bytes(data[pos + 8:pos + 16], "big")
         elif size == 0:
-            to_eof = pos
             size = remaining
         if not header <= size <= remaining:
             raise HLSDownloadError("Invalid or truncated HLS fMP4 box")
+        yield kind, pos, pos + header, pos + size
+        pos += size
+
+
+def _check_mdat_range(mdats: bytearray, start: int, end: int) -> None:
+    # Runs can be out of physical order. Search packed (start, end) pairs
+    # without allocating a Python object per box or rescanning the resource.
+    lo, hi = 0, len(mdats) // 16
+    while lo < hi:
+        mid = (lo + hi) // 2
+        pos = mid * 16
+        first = int.from_bytes(mdats[pos:pos + 8], "big")
+        limit = int.from_bytes(mdats[pos + 8:pos + 16], "big")
+        if start < first:
+            hi = mid
+        elif start >= limit:
+            lo = mid + 1
+        elif end <= limit:
+            return
+        else:
+            break
+    raise HLSDownloadError("Truncated HLS fMP4 sample data outside mdat")
+
+
+def _read_trex_sizes(data: bytes, start: int, end: int, sizes: dict[int, int]) -> None:
+    """Track defaults from this movie only. An absent or zero size proves no extent."""
+    for kind, _, first, limit in _fmp4_boxes(data, start, end):
+        if kind == b"mvex":
+            for child, _, pos, stop in _fmp4_boxes(data, first, limit):
+                if child == b"trex" and stop - pos >= 24 and data[pos] == 0:
+                    track = int.from_bytes(data[pos + 4:pos + 8], "big")
+                    size = int.from_bytes(data[pos + 16:pos + 20], "big")
+                    # Duplicate track defaults are ambiguous, never guess.
+                    sizes[track] = size if track not in sizes else 0
+
+
+def _check_traf(
+    data: bytes, start: int, end: int, moof: int, implicit_base: int | None,
+    mdats: bytearray, track_sizes: dict[int, int], origin: int | None,
+) -> int | None:
+    """Validate locatable runs and return the implicit base for the next track."""
+    base = cursor = default_size = None
+    for kind, _, pos, limit in _fmp4_boxes(data, start, end):
+        if kind not in (b"tfhd", b"trun"):
+            continue
+        if limit - pos < 8:
+            raise HLSDownloadError("Truncated HLS fMP4 track header")
+        flags = int.from_bytes(data[pos:pos + 4], "big")  # includes FullBox version
+        if kind == b"tfhd":
+            if flags & ~0x03003B:
+                return None
+            track = int.from_bytes(data[pos + 4:pos + 8], "big")
+            default_size = track_sizes.get(track) or None
+            pos += 8
+            if flags & 1:
+                # Absolute offsets require a known file origin. A separate
+                # init map and an independent segment need not share one.
+                if pos + 8 > limit:
+                    raise HLSDownloadError("Truncated HLS fMP4 base offset")
+                base = None if origin is None else int.from_bytes(data[pos:pos + 8], "big") - origin
+                pos += 8
+            else:
+                base = moof if flags & 0x020000 else implicit_base
+            cursor = base
+            # Skip optional description index and default duration.
+            pos += 4 * bin(flags & 0x0A).count("1")
+            if pos + 4 * bin(flags & 0x30).count("1") > limit:
+                raise HLSDownloadError("Truncated HLS fMP4 track defaults")
+            if flags & 0x10:
+                default_size = int.from_bytes(data[pos:pos + 4], "big")
+            continue
+
+        if flags & ~0x01000F05:  # unknown trun version or field layout
+            cursor = None
+            continue
+        count = int.from_bytes(data[pos + 4:pos + 8], "big")
+        pos += 8
+        # data_offset, first_sample_flags, then duration/size/flags/time offset per sample.
+        table = pos + 4 * bin(flags & 5).count("1")
+        stride = 4 * bin(flags & 0xF00).count("1")
+        if table + count * stride > limit:
+            raise HLSDownloadError("Truncated HLS fMP4 sample table")
+        if flags & 1 and base is not None:
+            cursor = base + int.from_bytes(data[pos:pos + 4], "big", signed=True)
+        if not count or cursor is None:
+            continue
+        if flags & 0x200:
+            first = table + (4 if flags & 0x100 else 0)
+            length = sum(int.from_bytes(data[i:i + 4], "big")
+                         for i in range(first, first + count * stride, stride))
+        elif default_size is not None:
+            length = count * default_size
+        else:
+            # Unknown size breaks the chain until a new explicit offset.
+            cursor = None
+            continue
+        if length:
+            _check_mdat_range(mdats, cursor, cursor + length)
+        cursor += length
+    return cursor
+
+
+def _write_fmp4_part(
+    handle: Any, data: bytes, *, segment: HLSSegment, initialized: bool, last: bool,
+    track_sizes: dict[int, int] | None = None,
+) -> None:
+    """Check box and known sample boundaries before appending any bytes."""
+    if track_sizes is None:
+        track_sizes = {}
+    mdats = bytearray()
+    to_eof: int | None = None
+    has_movie = initialized
+    has_payload = False
+    needs_data = False
+    has_fragment = False
+    for kind, pos, start, end in _fmp4_boxes(data, 0, len(data)):
+        if data[pos:pos + 4] == bytes(4):
+            to_eof = pos
         # An init map or byte-range slice may include a file-wide index that
         # legitimately references other ranges of that resource.
         if kind == b"sidx" and not segment.is_init and segment.byte_range is None:
-            _check_sidx_extent(data, pos + header, pos + size)
-        elif kind == b"moov" and size > header:
+            _check_sidx_extent(data, start, end)
+        elif kind == b"moov" and end > start:
             has_movie = True
         elif kind == b"moof":
             # With no MAP, the first actual media segment must provide its
             # own initialization before any movie fragment, even after GAPs.
             if not has_movie:
                 raise HLSDownloadError("Missing HLS fMP4 movie initialization")
-            if needs_data or size == header:
+            if needs_data or end == start:
                 raise HLSDownloadError("Incomplete HLS fMP4 fragment")
             needs_data = True
-        elif kind == b"mdat" and size > header:
+        elif kind == b"mdat" and end > start:
+            mdats.extend(start.to_bytes(8, "big"))
+            mdats.extend(end.to_bytes(8, "big"))
             has_payload = True
             if needs_data:
                 needs_data = False
                 has_fragment = True
-        pos += size
     if not has_movie:
         raise HLSDownloadError("Missing HLS fMP4 movie initialization")
     # A complete standalone (non-fragmented) MP4 may have mdat before moov.
     standalone = not initialized and last and has_payload
     if needs_data or (not segment.is_init and not (has_fragment or standalone)):
         raise HLSDownloadError("Missing HLS fMP4 media data")
+    if has_fragment or not last:
+        origin = segment.byte_range[0] if segment.byte_range else (None if initialized else 0)
+        for kind, moof, start, end in _fmp4_boxes(data, 0, len(data)):
+            if kind == b"moov":
+                track_sizes.clear()
+                if end - start >= 8:
+                    _read_trex_sizes(data, start, end, track_sizes)
+            if kind != b"moof" or segment.is_init or end - start < 8:
+                continue
+            implicit_base: int | None = moof
+            for child, _, first, limit in _fmp4_boxes(data, start, end):
+                if child == b"traf":
+                    implicit_base = _check_traf(
+                        data, first, limit, moof, implicit_base, mdats, track_sizes, origin,
+                    )
     if to_eof is None or last:
         handle.write(data)
         return
@@ -786,6 +911,7 @@ def download_hls_to_staged_part(
             total_written = 0
             head_sample = b""
             fmp4 = False
+            track_sizes: dict[int, int] = {}  # never carry defaults across fallback routes
             fd = os.open(part_path, flags, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 window_size = max(1, clamped_conns * 2)
@@ -815,7 +941,7 @@ def download_hls_to_staged_part(
                             if fmp4 or bmff:
                                 _write_fmp4_part(
                                     handle, seg_bytes, segment=segment,
-                                    initialized=fmp4, last=segment is all_segs[-1],
+                                    initialized=fmp4, last=segment is all_segs[-1], track_sizes=track_sizes,
                                 )
                                 fmp4 = True
                             else:
