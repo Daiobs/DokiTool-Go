@@ -2,8 +2,8 @@
 
 Zero third-party dependencies (Python 3.9+ standard library only).
 Security invariants:
-- BOTH `builtin` and `ffmpeg` engines fetch EVERY manifest, `#EXT-X-MAP` init
-  segment, and media segment exclusively through SafeHTTPFetcher (zero Cookie,
+- BOTH `builtin` and `ffmpeg` engines fetch every manifest, `#EXT-X-MAP` init
+  segment, and non-gap media segment exclusively through SafeHTTPFetcher (zero Cookie,
   anti-SSRF, per-hop DNS IP pinning, no HTTPS->HTTP downgrade, standard ports,
   narrow Referer). No external downloader binary is ever handed remote URLs.
 - Shared atomic byte-budget accounting across concurrent segment workers ensures
@@ -298,6 +298,8 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
     pending_byterange: tuple[int, int] | None = None
     last_end_by_url: dict[str, int] = {}
     saw_extinf = False
+    pending_gap = False
+    segment_count = 0
 
     for line in lines[1:]:
         if line == "#EXT-X-ENDLIST":
@@ -338,13 +340,18 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
                 raise HLSDownloadError("Non-positive #EXT-X-BYTERANGE length")
             pending_byterange = (br_len, int(m.group(2)) if m.group(2) is not None else -1)
             continue
+        if line == "#EXT-X-GAP":
+            pending_gap = True
+            continue
         if line.startswith("#EXTINF:"):
+            if saw_extinf:
+                raise HLSDownloadError("HLS segment missing URI")
             saw_extinf = True
             continue
         if line.startswith("#"):
             continue
         if not saw_extinf:
-            continue
+            raise HLSDownloadError("HLS media URI missing #EXTINF")
 
         abs_url = _resolve_hls_child_url(base_url, line)
         seg_br: tuple[int, int] | None = None
@@ -361,13 +368,20 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
             last_end_by_url[abs_url] = start + length
             pending_byterange = None
 
-        segments.append(HLSSegment(index=len(segments), url=abs_url, byte_range=seg_br))
-        saw_extinf = False
-        if len(segments) > MAX_HLS_SEGMENTS:
+        # GAP belongs to exactly one URI. It advances implicit byte offsets and
+        # counts toward the playlist limit, but must not be requested.
+        segment_count += 1
+        if segment_count > MAX_HLS_SEGMENTS:
             raise HLSDownloadError(f"HLS playlist exceeds {MAX_HLS_SEGMENTS} segment safety limit")
+        if not pending_gap:
+            segments.append(HLSSegment(index=segment_count - 1, url=abs_url, byte_range=seg_br))
+        pending_gap = False
+        saw_extinf = False
 
     if not has_endlist:
         raise HLSDownloadError("Live HLS streams without #EXT-X-ENDLIST are not supported")
+    if saw_extinf or pending_gap or pending_byterange is not None:
+        raise HLSDownloadError("HLS segment missing URI")
     if not segments:
         raise HLSDownloadError("HLS playlist contains no media segments")
     return ParsedMediaPlaylist(
@@ -375,6 +389,54 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
         segments=tuple(segments),
         has_discontinuity=has_discontinuity,
     )
+
+
+def _write_fmp4_part(handle: Any, data: bytes, *, is_init: bool, last: bool) -> None:
+    """Validate top-level box boundaries and preserve each fragment's original EOF."""
+    pos = 0
+    to_eof: int | None = None
+    has_movie = False
+    needs_data = False
+    has_fragment = False
+    while pos < len(data):
+        remaining = len(data) - pos
+        if remaining < 8:
+            raise HLSDownloadError("Incomplete HLS fMP4 box header")
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        header = 8
+        if size == 1:
+            header = 16
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+        elif size == 0:
+            to_eof = pos
+            size = remaining
+        if not header <= size <= remaining:
+            raise HLSDownloadError("Invalid or truncated HLS fMP4 box")
+        if kind == b"moov" and size > header:
+            has_movie = True
+        elif kind == b"moof":
+            if needs_data or size == header:
+                raise HLSDownloadError("Incomplete HLS fMP4 fragment")
+            needs_data = True
+        elif kind == b"mdat" and needs_data and size > header:
+            needs_data = False
+            has_fragment = True
+        pos += size
+    if is_init and not has_movie:
+        raise HLSDownloadError("Missing HLS fMP4 movie initialization")
+    if not is_init and (needs_data or not has_fragment):
+        raise HLSDownloadError("Missing HLS fMP4 media data")
+    if to_eof is None or last:
+        handle.write(data)
+        return
+    # A size of zero extends to the end of the *resource*. Keep it from
+    # swallowing later fragments in the concatenated file. Preserve offsets
+    # and avoid copying the payload, which can span the entire byte budget.
+    view = memoryview(data)
+    handle.write(view[:to_eof])
+    handle.write((len(data) - to_eof).to_bytes(4, "big"))
+    handle.write(view[to_eof + 4:])
 
 
 def _strip_id3v2_prefix(head: bytes) -> bytes:
@@ -538,6 +600,8 @@ def _fetch_hls_segment_bytes(
         body = b"".join(chunks)
         if cl_raw.isdigit() and raw_hard_cap is None and len(body) != int(cl_raw):
             raise HLSDownloadError(f"Truncated HLS segment ({len(body)} vs Content-Length {cl_raw})")
+        if not body:
+            raise HLSDownloadError("Empty HLS initialization segment" if seg.is_init else "Empty HLS media segment")
 
         if seg.byte_range is not None:
             assert expected_len is not None
@@ -676,6 +740,7 @@ def download_hls_to_staged_part(
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
             total_written = 0
             head_sample = b""
+            fmp4 = False
             fd = os.open(part_path, flags, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 window_size = max(1, clamped_conns * 2)
@@ -692,13 +757,24 @@ def download_hls_to_staged_part(
                         while pending_window:
                             fut = pending_window.popleft()
                             seg_bytes = fut.result()
+                            is_init = playlist.init_segment is not None and total_written == 0
+                            if is_init:
+                                fmp4 = seg_bytes[4:8] == b"ftyp"
+                            elif playlist.init_segment is not None and len(head_sample) < 8 and seg_bytes[4:8] in (
+                                b"styp", b"sidx", b"moof",
+                            ):
+                                raise HLSDownloadError("Incomplete HLS fMP4 initialization header")
                             total_written += len(seg_bytes)
                             if total_written > max_bytes:
                                 budget.cancel_event.set()
                                 raise SizeLimitExceededError(f"HLS stream exceeded {max_bytes} byte limit")
                             if len(head_sample) < 4096:
                                 head_sample += seg_bytes[: 4096 - len(head_sample)]
-                            handle.write(seg_bytes)
+                            if fmp4:
+                                _write_fmp4_part(handle, seg_bytes, is_init=is_init,
+                                                 last=not pending_window and next_idx == len(all_segs))
+                            else:
+                                handle.write(seg_bytes)
                             if next_idx < len(all_segs) and not budget.cancel_event.is_set():
                                 pending_window.append(
                                     pool.submit(_fetch_hls_segment_bytes, fetcher, all_segs[next_idx], budget)
@@ -743,30 +819,21 @@ def download_hls_to_staged_part(
                 return remux_out, final_size, target_ext, False
 
             return part_path, total_written, detected_ext, False
-        except (SecurityError, SizeLimitExceededError, BudgetYieldError):
+        except BaseException as exc:
+            # Interrupts must clean up the same staging files and reservations
+            # as ordinary failures, but must never start another route.
             if part_path.exists() and not part_path.is_symlink():
                 part_path.unlink()
             if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
                 remux_out.unlink()
             if budget is not None:
                 budget.release_parent()
-            raise
-        except HLSDownloadExpiredError as exc:
-            if part_path.exists() and not part_path.is_symlink():
-                part_path.unlink()
-            if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
-                remux_out.unlink()
-            if budget is not None:
-                budget.release_parent()
-            saw_expired = True
-            last_err = exc
-        except Exception as exc:
-            if part_path.exists() and not part_path.is_symlink():
-                part_path.unlink()
-            if remux_out is not None and remux_out.exists() and not remux_out.is_symlink():
-                remux_out.unlink()
-            if budget is not None:
-                budget.release_parent()
+            if not isinstance(exc, Exception) or isinstance(
+                exc, (SecurityError, SizeLimitExceededError, BudgetYieldError)
+            ):
+                raise
+            if isinstance(exc, HLSDownloadExpiredError):
+                saw_expired = True
             last_err = exc
 
     if saw_expired:
