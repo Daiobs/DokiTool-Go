@@ -13,7 +13,7 @@ export function fakeIndexedDB(options = {}) {
         if (options.openFails) { request.error = new Error('open failed'); request.onerror?.(); return; }
         request.result = {
           close() {}, createObjectStore() {},
-          transaction() {
+          transaction(_name, mode) {
             const tx = { pending: 0, stopped: false, abort() { this.stopped = true; this.onabort?.(); } };
             const operation = action => {
               const result = {}; tx.pending++;
@@ -22,7 +22,16 @@ export function fakeIndexedDB(options = {}) {
                 try { result.result = action(); result.onsuccess?.(); }
                 catch (error) { tx.error = error; tx.stopped = true; tx.onerror?.(); }
                 tx.pending--;
-                queueMicrotask(() => { if (!tx.pending && !tx.stopped) { tx.stopped = true; tx.oncomplete?.(); } });
+                queueMicrotask(() => {
+                  if (tx.pending || tx.stopped) return;
+                  const complete = () => {
+                    if (tx.stopped) return;
+                    tx.stopped = true;
+                    tx.oncomplete?.();
+                  };
+                  if (mode === 'readonly' && options.beforeReadonlyComplete) options.beforeReadonlyComplete(complete);
+                  else complete();
+                });
               });
               return result;
             };

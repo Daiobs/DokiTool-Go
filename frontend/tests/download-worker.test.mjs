@@ -590,7 +590,7 @@ test('finished elapsed time and average speed remain stable across later queries
 test('worker reports its build and separates total elapsed time from transfer speed', async t => {
   const h = harness(async () => media()); t.after(() => h.close());
   const ping = await h.send({ action: 'ping' });
-  assert.equal(ping.workerBuild, 'downloads-20261208.1');
+  assert.equal(ping.workerBuild, 'downloads-20261212.1');
   assert.equal(ping.capabilities.admission, true);
   await h.start(1, [], { startedAt: 995_000 });
   assert.equal((await h.query(1)).elapsed, 5);
@@ -2419,4 +2419,42 @@ test('smallRouteFailover: pre-header blackhole (5s) and pre-commit trickle (1.5s
     assert.equal((await reader.read()).done, true);
     assert.equal((await h.query(5)).status, 'completed');
   }
+});
+
+test('cancel and query arriving while START awaits IndexedDB serialize cleanly with zero media fetch', async t => {
+  let releaseRead, reads = 0, fetches = 0;
+  const db = fakeIndexedDB({
+    beforeReadonlyComplete(complete) {
+      if (++reads === 1) releaseRead = complete;
+      else complete();
+    },
+  });
+  const h = harness(async () => { fetches++; return media(); }, db);
+  t.after(() => h.close());
+
+  // The store resolves on transaction completion, not request.onsuccess.
+  const replies = [];
+  const track = (name, promise) => promise.then(reply => { replies.push(name); return reply; });
+  const start = track('start', h.admit(1));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof releaseRead, 'function');
+  const cancel = track('cancel', h.cancel(1));
+  const query = track('query', h.query(1));
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(h.clientLookups.length, 3, 'all three messages reached the Worker');
+    assert.deepEqual([...replies], [], 'no reply before the initial transaction completes');
+    assert.equal(reads, 1);
+    assert.equal(db.writes, 0);
+  } finally {
+    releaseRead();
+  }
+  const [startReply, cancelReply, queryReply] = await Promise.all([start, cancel, query]);
+  assert.equal(startReply.error, undefined);
+  assert.equal(cancelReply.error, undefined);
+  assert.equal(cancelReply.snapshot?.status, 'cancelled');
+  assert.equal(queryReply?.status, 'cancelled');
+  assert.equal(db.records.get(id(1)).snapshot.status, 'cancelled');
+  assert.equal((await h.download(1)).status, 404);
+  assert.equal(fetches, 0, 'cancelled task must never fetch media');
 });

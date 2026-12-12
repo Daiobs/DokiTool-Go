@@ -20,7 +20,17 @@ const sessions = new WeakMap<ServiceWorker, WorkerSession>();
 const UPDATE_CHECK_COOLDOWN_MS = 10 * 60_000;
 const checkedUpdates = new Map<string, number>();
 let connection: Promise<WorkerSession | null> | undefined;
+let connectionFresh = false;
 let discovery: Promise<ServiceWorkerRegistration | undefined> | undefined;
+
+/** Record an observed live execution instance without mutating older task sessions. */
+export function syncSessionInstance(worker: ServiceWorker, instance: string): void {
+  if (!instance || worker.state !== "activated") return;
+  const existing = sessions.get(worker);
+  if (existing && existing.instance !== instance) {
+    sessions.set(worker, { ...existing, instance });
+  }
+}
 
 export function rpc(worker: ServiceWorker, message: object): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
@@ -220,7 +230,11 @@ async function connect(create: boolean): Promise<WorkerSession | null> {
       // subscriptions belong to the page. Cross-realm worker wrappers differ.
       worker = reg.active;
       if (!worker || worker.state !== "activated" || controller.state !== "activated") throw new Error("下载服务正在更新，请稍后重试");
-      let session = sessions.get(worker);
+      // A ServiceWorker object survives idle termination and same-version
+      // re-execution with a brand-new `workerInstance`. Always refresh the
+      // lightweight ping handshake before starting a new download so stale
+      // execution IDs never reject the active worker's START/ready replies.
+      let session = create ? undefined : sessions.get(worker);
       if (!session) {
         const reply = await rpc(worker, { action: "ping" });
         if (reply.protocol !== PROTOCOL) throw new Error("下载服务版本不兼容，请刷新页面后重试");
@@ -250,11 +264,16 @@ export async function workerSession(create: boolean): Promise<WorkerSession | nu
     if (create) throw new StreamingUnavailableError("当前浏览器不支持流式下载");
     return null;
   }
-  if (connection) {
+  while (connection) {
+    const joinedFresh = connectionFresh;
     const session = await connection;
-    if (session || !create) return session;
-    if (connection) return connection;
+    if (!create) return session;
+    if (session && joinedFresh) return session;
   }
-  connection = connect(create).finally(() => { connection = undefined; });
+  connectionFresh = create;
+  connection = connect(create).finally(() => {
+    connection = undefined;
+    connectionFresh = false;
+  });
   return connection;
 }

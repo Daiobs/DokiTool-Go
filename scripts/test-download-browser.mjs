@@ -2,7 +2,8 @@
 // 1. node scripts/test-download-browser.mjs serve <empty-run-dir>
 // 2. Start a separate Chromium: --headless=new --remote-debugging-port=0
 //    --user-data-dir=<new-test-profile>. Never reuse a personal profile.
-// 3. node scripts/test-download-browser.mjs check <run-dir> <new-test-profile>
+// 3. Build frontend/dist for the full check (individual cases only need the Worker).
+// 4. node scripts/test-download-browser.mjs check <run-dir> <new-test-profile>
 // Optional trailing case name runs a single fixture for regression diagnosis.
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
@@ -32,7 +33,30 @@ function pngChunk(name, data) {
 const ihdr = Buffer.from('00000100000001000802000000', 'hex')
 const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), pngChunk('IHDR', ihdr),
   pngChunk('IDAT', deflateSync(Buffer.alloc(256 * (1 + 256 * 3)), { level: 0 })), pngChunk('IEND', Buffer.alloc(0))])
-const media = { png, mov: await readFile(new URL('one-frame.mov', fixtures)), mp4: await readFile(new URL('one-frame.mp4', fixtures)) }
+const media = { png, mov: await readFile(new URL('one-frame.mov', fixtures)), mp4: await readFile(new URL('one-frame.mp4', fixtures)), jpg: await readFile(new URL('sample.jpg', fixtures)) }
+
+function buildSyntheticJpeg(seed, targetBytes = 202_546) {
+  const base = media.jpg
+  assert.equal(base[0], 0xff)
+  assert.equal(base[1], 0xd8)
+  const extraNeeded = Math.max(0, targetBytes - base.length)
+  const segments = []
+  let remaining = extraNeeded
+  let segIdx = 0
+  while (remaining >= 4) {
+    const segTotal = Math.min(remaining, 65_535)
+    const payloadLen = segTotal - 4
+    const seg = Buffer.alloc(segTotal)
+    seg[0] = 0xff
+    seg[1] = 0xfe
+    seg.writeUInt16BE(payloadLen + 2, 2)
+    seg.fill((seed * 31 + segIdx * 17 + 0x41) & 0xff, 4)
+    segments.push(seg)
+    remaining -= segTotal
+    segIdx++
+  }
+  return Buffer.concat([base.subarray(0, 2), ...segments, base.subarray(2)])
+}
 const cases = [
   { name: 'gzip-hidden', gzip: true },
   { name: 'gzip-visible', gzip: true, expose: true },
@@ -422,8 +446,8 @@ async function checkNative() {
         input.value = ${JSON.stringify('https://www.youtube.com/watch?v=r1_' + tc.name)};
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`, false)
-      await delay(50)
-      await evaluate(page, "document.querySelector('input[data-initial-url]').parentElement.querySelector('button').click()", false)
+      await until(() => evaluate(page, "!!document.querySelector('button.enterprise-btn:enabled')"), 'native parse button')
+      await evaluate(page, "document.querySelector('button.enterprise-btn').click()", false)
       await until(async () => {
         const st = await readPageState()
         return st.title === `Title_${tc.name}` && st.videoSrc.includes(`id=${tc.name}`) && st
@@ -556,9 +580,484 @@ async function checkNative() {
   console.log('Cross-origin native isolation browser fixtures passed:', report.cases.length)
 }
 
+async function checkContinuity() {
+  await mkdir(runDir, { recursive: true })
+  const downloads = path.join(runDir, 'saved-continuity')
+  await mkdir(downloads, { recursive: true })
+  assert.equal((await readdir(downloads)).length, 0, 'use an empty download directory')
+  const distRoot = path.resolve(only || new URL('../frontend/dist', import.meta.url).pathname)
+
+  const fixturesByKey = {
+    'single-1.jpg': buildSyntheticJpeg(1, 202_546),
+    'single-2.jpg': buildSyntheticJpeg(2, 202_546),
+    'restart-a.jpg': buildSyntheticJpeg(3, 2_200_000),
+    'restart-b.jpg': buildSyntheticJpeg(4, 2_200_000),
+    'restart-c.jpg': buildSyntheticJpeg(5, 202_546),
+    'slow-ok.jpg': buildSyntheticJpeg(6, 202_546),
+    'slow-cancel.jpg': buildSyntheticJpeg(7, 202_546),
+    'inflight-1.jpg': buildSyntheticJpeg(8, 2_200_000),
+    'inflight-2.jpg': buildSyntheticJpeg(9, 2_200_000),
+    'inflight-3.jpg': buildSyntheticJpeg(10, 202_546),
+  }
+
+  const cdnHits = []
+  const activeSlowResponses = []
+  const prefixSize = 512 * 1024
+  let finishFallback
+  const fullGets = key => cdnHits.filter(h => h.key === key && !h.range)
+  const rangeGets = key => cdnHits.filter(h => h.key === key && h.range).map(h => h.range)
+  const cdnServer = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1')
+    const key = u.pathname.replace(/^\/media\//, '')
+    const buf = fixturesByKey[key]
+    if (!buf) { res.writeHead(404).end(); return }
+    const baseHeaders = {
+      'Content-Type': 'image/jpeg',
+      'Accept-Ranges': 'bytes',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store',
+    }
+    // The gallery also previews the original URL. It must not consume a
+    // stalled body or count as a transfer from the download Worker.
+    if (req.headers['sec-fetch-dest'] === 'image' || u.searchParams.has('preview')) {
+      res.writeHead(200, baseHeaders).end(buf)
+      return
+    }
+    if (req.method !== 'GET') { res.writeHead(405).end(); return }
+    const rangeHeader = req.headers.range
+    const hit = { at: performance.now(), key, range: rangeHeader || null }
+    cdnHits.push(hit)
+    res.on('close', () => { hit.aborted = !res.writableEnded })
+    if (key === 'restart-a.jpg') baseHeaders['Access-Control-Expose-Headers'] = 'Accept-Ranges, Content-Range'
+    if (typeof rangeHeader === 'string') {
+      const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim())
+      if (m) {
+        const start = Number(m[1])
+        const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1
+        const slice = buf.subarray(start, end + 1)
+        res.writeHead(206, {
+          ...baseHeaders,
+          'Content-Length': String(slice.length),
+          'Content-Range': `bytes ${start}-${end}/${buf.length}`,
+        })
+        // The header-hidden probe deliberately disagrees with the initial body.
+        // A successful hash can only come from retaining the initial stream.
+        res.end(key === 'restart-b.jpg' ? Buffer.alloc(slice.length) : slice)
+        if (key === 'restart-b.jpg') finishFallback?.()
+        return
+      }
+    }
+    if (key === 'restart-a.jpg' || key === 'restart-b.jpg') {
+      // Keep the initial read bounded on both paths. Only B gets an initial
+      // stream tail, released when the Range probe arrives.
+      res.writeHead(200, { ...baseHeaders, 'Content-Length': String(buf.length) })
+      res.write(buf.subarray(0, prefixSize))
+      if (key === 'restart-b.jpg') finishFallback = () => res.end(buf.subarray(prefixSize))
+      return
+    }
+    if (key === 'slow-ok.jpg') {
+      const timer = setTimeout(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          hit.firstByteMs = performance.now() - hit.at
+          res.writeHead(200, { ...baseHeaders, 'Content-Length': String(buf.length) })
+          res.end(buf)
+        }
+      }, 2200)
+      res.on('close', () => clearTimeout(timer))
+      return
+    }
+    if (key === 'slow-cancel.jpg' || key === 'inflight-1.jpg' || key === 'inflight-2.jpg') {
+      res.writeHead(200, { ...baseHeaders, 'Content-Length': String(buf.length) })
+      res.write(buf.subarray(0, 65_536))
+      const timer = setTimeout(() => {
+        if (!res.destroyed && !res.writableEnded) res.end(buf.subarray(65_536))
+      }, 25_000)
+      activeSlowResponses.push({ res, timer })
+      res.on('close', () => clearTimeout(timer))
+      return
+    }
+    res.writeHead(200, { ...baseHeaders, 'Content-Length': String(buf.length) })
+    res.end(buf)
+  })
+  await new Promise((resolve, reject) => cdnServer.once('error', reject).listen(0, '127.0.0.1', resolve))
+  const cdnOrigin = `http://127.0.0.1:${cdnServer.address().port}`
+
+  const catalogJson = await readFile(new URL('../frontend/src/generated/platform-catalog.json', import.meta.url))
+  const makeImageItem = (id, index, title, key, includePreviewParam = false) => {
+    const url = `${cdnOrigin}/media/${key}`
+    const coverUrl = includePreviewParam ? `${url}?preview=1` : url
+    return {
+      id,
+      index,
+      type: 'image',
+      state: 'ready',
+      title,
+      cover: { url: coverUrl },
+      default: { variant_id: 'orig', source_id: `src-${id}`, url },
+      variants: [{
+        id: 'orig',
+        label: '1724x1302',
+        metadata: { width: 1724, height: 1302, extension: 'jpg', mime_type: 'image/jpeg' },
+        delivery: { kind: 'file', sources: [{ id: `src-${id}`, url, size_bytes: fixturesByKey[key].length, browser_fetch: 'allowed' }] },
+      }],
+    }
+  }
+
+  const appServer = createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://localhost')
+    if (u.pathname === '/api/parse') {
+      const target = u.searchParams.get('url') || ''
+      let contentId = '1001', title = 'Continuity Single 1', items = [makeImageItem('img-1', 1, 'Continuity Single 1', 'single-1.jpg')]
+      if (target.includes('status/1002')) {
+        contentId = '1002'; title = 'Continuity Single 2'
+        items = [makeImageItem('img-2', 1, 'Continuity Single 2', 'single-2.jpg')]
+      } else if (target.includes('status/2001')) {
+        contentId = '2001'; title = 'Restart Batch Three'
+        items = [
+          makeImageItem('rst-1', 1, 'Restart Batch A', 'restart-a.jpg'),
+          makeImageItem('rst-2', 2, 'Restart Batch B', 'restart-b.jpg'),
+          makeImageItem('rst-3', 3, 'Restart Batch C', 'restart-c.jpg'),
+        ]
+      } else if (target.includes('status/3001')) {
+        contentId = '3001'; title = 'Slow Complete Single'
+        items = [makeImageItem('slow-1', 1, 'Slow Complete Single', 'slow-ok.jpg', true)]
+      } else if (target.includes('status/3002')) {
+        contentId = '3002'; title = 'Slow Cancel Single'
+        items = [makeImageItem('slow-2', 1, 'Slow Cancel Single', 'slow-cancel.jpg', true)]
+      } else if (target.includes('status/4001')) {
+        contentId = '4001'; title = 'InFlight Kill Batch'
+        items = [
+          makeImageItem('inf-1', 1, 'InFlight One', 'inflight-1.jpg', true),
+          makeImageItem('inf-2', 2, 'InFlight Two', 'inflight-2.jpg', true),
+          makeImageItem('inf-3', 3, 'InFlight Three', 'inflight-3.jpg', true),
+        ]
+      }
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        schema_version: '1.0',
+        code: 'OK',
+        data: { platform: 'x', content_id: contentId, title, source_url: target, default_item_id: items[0].id, items },
+      }))
+    }
+    if (u.pathname === '/api/platforms') return res.writeHead(200, { 'Content-Type': 'application/json' }).end(catalogJson)
+    const file = path.resolve(distRoot, '.' + (u.pathname === '/' ? '/index.html' : u.pathname))
+    if (!file.startsWith(distRoot + path.sep)) return res.writeHead(404).end()
+    const type = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.json': 'application/json' }[path.extname(file)] || 'application/octet-stream'
+    try {
+      const body = await readFile(file)
+      return res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' }).end(body)
+    } catch (error) {
+      if (error.code === 'ENOENT') return res.writeHead(404).end()
+      throw error
+    }
+  })
+  await new Promise((resolve, reject) => appServer.once('error', reject).listen(0, '127.0.0.1', resolve))
+  const appOrigin = `http://127.0.0.1:${appServer.address().port}`
+
+  const swVersions = new Map()
+  const attachments = []
+  const browser = await connect(profile, evt => {
+    if (evt.method === 'Browser.downloadWillBegin') {
+      const url = new URL(evt.params.url)
+      if (url.origin === appOrigin && url.pathname.startsWith('/downloads/file/')) attachments.push(url.pathname.split('/')[3])
+    }
+    if (evt.method === 'ServiceWorker.workerVersionUpdated') {
+      for (const v of evt.params.versions || []) swVersions.set(v.versionId, v)
+    }
+  })
+  const { send } = browser
+  const report = { browser: await send('Browser.getVersion'), appOrigin, cdnOrigin, scenarios: {} }
+  let pageTargetId = null
+
+  try {
+    await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads, eventsEnabled: true })
+    const { targetId } = await send('Target.createTarget', { url: appOrigin + '/' })
+    pageTargetId = targetId
+    const { sessionId: page } = await send('Target.attachToTarget', { targetId, flatten: true })
+    // Keep the floating panel clear of gallery buttons during real mouse input.
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 980, deviceScaleFactor: 1, mobile: false }, page)
+    await send('ServiceWorker.enable', {}, page)
+
+    const evalPage = async (expr, userGesture = false) => {
+      const reply = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true, userGesture }, page)
+      if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description || reply.exceptionDetails.text)
+      return reply.result.value
+    }
+
+    await until(() => evalPage("!!document.querySelector('input[data-initial-url]')"), 'SPA form')
+    await evalPage(`(() => {
+      window.__swMsgs = [];
+      navigator.serviceWorker.addEventListener('message', e => {
+        if (e.data?.channel === 'dokitool-download') {
+          window.__swMsgs.push({
+            at: Date.now(),
+            id: e.data.snapshot?.id,
+            status: e.data.snapshot?.status,
+            delivery: e.data.snapshot?.delivery,
+            workerInstance: e.data.snapshot?.workerInstance,
+            revision: e.data.snapshot?.revision,
+            error: e.data.snapshot?.error,
+          });
+        }
+      });
+    })()`)
+
+    const click = async (selector, index = 0) => {
+      const point = await until(() => evalPage(`(() => {
+        const button = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+        if (!button || button.disabled) return null;
+        button.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+        return button.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+      })()`), `clickable ${selector} #${index}`)
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point }, page)
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point }, page)
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point }, page)
+    }
+    await evalPage(`window.trusted = []; document.addEventListener('click', e => {
+      if (e.target.closest('[data-gallery-item-download]')) window.trusted.push(e.isTrusted);
+    }, true)`)
+    const parseUrl = async (url, expectedTitle) => {
+      await evalPage(`(() => {
+        const input = document.querySelector('input[data-initial-url]');
+        input.value = ${JSON.stringify(url)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`)
+      await click('button.enterprise-btn')
+      await until(() => evalPage(`document.body.innerText.includes(${JSON.stringify(expectedTitle)})`), `parsed ${expectedTitle}`)
+    }
+
+    const readCards = () => evalPage(`(() => [...document.querySelectorAll('[data-download-state]')].map(el => ({
+      id: el.dataset.downloadId,
+      taskId: el.dataset.taskId,
+      instance: el.dataset.workerInstance,
+      build: el.dataset.workerBuild,
+      state: el.dataset.downloadState,
+      transport: el.dataset.downloadTransport || null,
+      text: el.innerText.replace(/\\s+/g, ' ').trim(),
+    })))()`)
+
+    const savedFiles = new Map()
+    const verifySavedJpeg = async (filename, expectedBuf) => {
+      const hash = sha256(expectedBuf)
+      const data = await until(async () => {
+        const bytes = await readFile(path.join(downloads, filename)).catch(() => null)
+        return bytes?.length === expectedBuf.length && bytes
+      }, `saved ${filename} (${expectedBuf.length} bytes)`)
+      assert.equal(sha256(data), hash, filename)
+      const savedAt = performance.now()
+      savedFiles.set(filename, hash)
+      const decoded = await evalPage(`(async () => {
+        const b64 = ${JSON.stringify(data.toString('base64'))};
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+        const dims = { width: bmp.width, height: bmp.height };
+        bmp.close();
+        return dims;
+      })()`)
+      assert.ok(decoded.width > 0 && decoded.height > 0, `decoded JPEG dimensions invalid: ${JSON.stringify(decoded)}`)
+      return { filename, bytes: data.length, sha256: hash, decoded, savedAt }
+    }
+
+    const stopActiveDownloadWorker = async () => {
+      const activeVer = [...swVersions.values()].find(v => v.status === 'activated' && v.scriptURL === appOrigin + '/downloads/worker.js')
+      assert.ok(activeVer, 'activated download worker version must exist')
+      assert.equal(activeVer.runningStatus, 'running')
+      await send('ServiceWorker.stopWorker', { versionId: activeVer.versionId }, page)
+      await until(() => swVersions.get(activeVer.versionId)?.runningStatus === 'stopped', 'download SW stopped')
+      return activeVer.versionId
+    }
+
+    // Scenario 1: Same-page consecutive single-image downloads (real click -> real disk)
+    await parseUrl('https://x.com/user/status/1001', 'Continuity Single 1')
+    await click('[data-gallery-item-download]')
+    const file1 = await verifySavedJpeg('Continuity Single 1.jpg', fixturesByKey['single-1.jpg'])
+    await until(async () => (await readCards()).filter(c => c.state === 'completed').length === 1, 'card 1 completed')
+    const card1 = (await readCards())[0]
+    assert.equal(card1.transport, 'browser_streaming')
+
+    await parseUrl('https://x.com/user/status/1002', 'Continuity Single 2')
+    await click('[data-gallery-item-download]')
+    const file2 = await verifySavedJpeg('Continuity Single 2.jpg', fixturesByKey['single-2.jpg'])
+    await until(async () => (await readCards()).filter(c => c.state === 'completed').length === 2, 'card 2 completed')
+
+    const instance1 = await evalPage(`(async () => {
+      const reg = await navigator.serviceWorker.getRegistration('/downloads/');
+      window.__savedActiveSw = reg.active;
+      return document.querySelector('[data-worker-instance]')?.dataset.workerInstance;
+    })()`)
+    assert.ok(instance1, 'recorded initial SW workerInstance')
+    report.scenarios.consecutive_same_page = { passed: true, instance1, files: [file1, file2] }
+
+    // Scenario 2: Same-version SW restart (after 4.3s bridge release), 2 concurrent + 1 queued (including >2 MiB streaming file)
+    await delay(4300)
+    await stopActiveDownloadWorker()
+    const swIdentityAfterStop = await evalPage(`(async () => {
+      const reg = await navigator.serviceWorker.getRegistration('/downloads/');
+      return { sameObject: reg.active === window.__savedActiveSw, state: reg.active?.state };
+    })()`)
+    assert.equal(swIdentityAfterStop.sameObject, true, 'ServiceWorker JS object identity must stay unchanged across same-version restart')
+    assert.equal(swIdentityAfterStop.state, 'activated')
+
+    await parseUrl('https://x.com/user/status/2001', 'Restart Batch Three')
+    await delay(300)
+    for (let i = 0; i < 3; i++) await click('[data-gallery-item-download]', i)
+
+    const [fileA, fileB, fileC] = await Promise.all([
+      verifySavedJpeg('Restart Batch A_P1.jpg', fixturesByKey['restart-a.jpg']),
+      verifySavedJpeg('Restart Batch B_P2.jpg', fixturesByKey['restart-b.jpg']),
+      verifySavedJpeg('Restart Batch C_P3.jpg', fixturesByKey['restart-c.jpg']),
+    ])
+    await until(async () => (await readCards()).filter(c => c.state === 'completed').length === 5, 'all 3 post-restart cards completed')
+    const restarted = (await readCards()).filter(c => c.text.includes('Restart Batch'))
+    assert.equal(restarted.length, 3)
+    const instance2 = restarted[0].instance
+    assert.ok(restarted.every(c => c.instance === instance2 && c.build === card1.build && c.transport === 'browser_streaming'))
+    assert.ok(instance2 && instance2 !== instance1, `expected new workerInstance after restart, got ${instance2} vs ${instance1}`)
+    const probe = `bytes=${prefixSize}-${prefixSize + 1024 * 1024 - 1}`
+    const tail = `bytes=${prefixSize + 1024 * 1024}-${fileA.bytes - 1}`
+    assert.deepEqual(rangeGets('restart-a.jpg'), [probe, tail])
+    await until(() => fullGets('restart-a.jpg')[0]?.aborted, 'prefix-only initial stream cancelled')
+    assert.deepEqual(rangeGets('restart-b.jpg'), [probe])
+    report.scenarios.same_version_restart_three_tasks = {
+      passed: true,
+      instance1,
+      instance2,
+      sameWorkerObject: swIdentityAfterStop.sameObject,
+      prefixBytes: prefixSize,
+      initialStreamAborted: true,
+      exposedContentRange: rangeGets('restart-a.jpg'),
+      hiddenContentRangeFallback: rangeGets('restart-b.jpg'),
+      files: [fileA, fileB, fileC],
+    }
+
+    // Scenario 3: Slow first-byte (2.2s) continues cleanly & Explicit UI Cancel never self-restarts
+    await parseUrl('https://x.com/user/status/3001', 'Slow Complete Single')
+    await click('[data-gallery-item-download]')
+    const fileSlow = await verifySavedJpeg('Slow Complete Single.jpg', fixturesByKey['slow-ok.jpg'])
+    await until(async () => (await readCards()).filter(c => c.state === 'completed').length === 6, 'slow card completed')
+
+    const slowFirstByteMs = fullGets('slow-ok.jpg')[0]?.firstByteMs
+    assert.ok(slowFirstByteMs >= 2000)
+    const filesBeforeCancel = savedFiles.size
+    await parseUrl('https://x.com/user/status/3002', 'Slow Cancel Single')
+    await click('[data-gallery-item-download]')
+    await until(async () => (await readCards()).some(c => c.state === 'downloading' && c.text.includes('Slow Cancel')), 'slow-cancel entered downloading')
+    await evalPage(`(() => {
+      const card = [...document.querySelectorAll('[data-download-state="downloading"]')].find(el => el.innerText.includes('Slow Cancel'));
+      const btn = card && [...card.querySelectorAll('button')].find(b => /取消|Cancel/i.test(b.innerText || b.title || b.getAttribute('aria-label') || ''));
+      if (!btn) throw new Error('missing cancel button on slow-cancel card');
+      btn.setAttribute('data-fixture-cancel', '');
+    })()`)
+    await click('[data-fixture-cancel]')
+    await until(async () => {
+      const c = (await readCards()).find(x => x.text.includes('Slow Cancel'))
+      return c && c.state === 'cancelled' && c
+    }, 'slow-cancel confirmed cancelled')
+    const cancelledCard = (await readCards()).find(x => x.text.includes('Slow Cancel'))
+    assert.ok(!/排队中|Queued/i.test(cancelledCard.text), `cancelled card must not show stale queued text: ${cancelledCard.text}`)
+    assert.ok(cancelledCard.taskId)
+    await until(() => evalPage(`window.__swMsgs.some(m => m.id === ${JSON.stringify(cancelledCard.taskId)} && m.status === 'cancelled')`), 'Worker confirms cancellation')
+    await until(() => fullGets('slow-cancel.jpg')[0]?.aborted, 'slow response aborted')
+    assert.deepEqual(rangeGets('slow-cancel.jpg'), [])
+    assert.equal((await readdir(downloads)).filter(n => !n.endsWith('.crdownload')).length, filesBeforeCancel, 'cancelled download must not produce a file')
+    report.scenarios.slow_and_explicit_cancel = { passed: true, slowFile: fileSlow, slowFirstByteMs, cancelledCard, aborted: true }
+
+    // Two active streams and one queued task. Measure from the actual stop,
+    // separately from page parsing, the poll cadence and JPEG decoding.
+    await parseUrl('https://x.com/user/status/4001', 'InFlight Kill Batch')
+    await delay(300)
+    for (let i = 0; i < 3; i++) await click('[data-gallery-item-download]', i)
+    const before = await until(async () => {
+      const cards = await readCards()
+      const rows = ['One', 'Two', 'Three'].map(name => cards.find(c => c.text.includes('InFlight ' + name)))
+      return rows[0]?.state === 'downloading' && rows[1]?.state === 'downloading' && rows[2]?.state === 'queued' && rows
+    }, '2 active downloading + 1 queued before in-flight SW stop')
+    assert.ok(before.slice(0, 2).every(c => c.taskId && c.instance === instance2 && c.build === card1.build))
+    assert.equal(fullGets('inflight-3.jpg').length, 0)
+    const requestedAt = performance.now()
+    await stopActiveDownloadWorker()
+    const stoppedAt = performance.now()
+    const [fileInflight3, completedAt] = await Promise.all([
+      verifySavedJpeg('InFlight Three_P3.jpg', fixturesByKey['inflight-3.jpg']),
+      until(async () => (await readCards()).some(c => c.id === before[2].id && c.state === 'completed') && performance.now(),
+        '3rd queued task completed after in-flight SW kill'),
+    ])
+    const finalCards = await readCards()
+    const [first, second, third] = before.map(row => finalCards.find(c => c.id === row.id))
+    for (const [index, card] of [first, second].entries()) {
+      assert.ok(card, 'interrupted task must remain visible')
+      assert.equal(card.taskId, before[index].taskId)
+      assert.equal(card.state, 'unknown')
+      assert.match(card.text, /暂时无法获取进度|Progress temporarily unavailable/)
+      assert.equal(card.instance, instance2)
+    }
+    assert.equal(third.state, 'completed')
+    assert.equal(third.build, card1.build)
+    assert.ok(third.instance && third.instance !== instance2)
+    assert.equal(await evalPage("(async () => (await navigator.serviceWorker.getRegistration('/downloads/')).active === window.__savedActiveSw)()"), true)
+    report.scenarios.inflight_sw_termination_queue_recovery = {
+      passed: true,
+      previousInstance: instance2,
+      recoveryInstance: third.instance,
+      nominalPollMs: 5000,
+      stopConfirmationMs: stoppedAt - requestedAt,
+      stopToThirdGetMs: fullGets('inflight-3.jpg')[0].at - requestedAt,
+      stopToCompletedCardMs: completedAt - requestedAt,
+      stopToVerifiedFileMs: fileInflight3.savedAt - requestedAt,
+      interruptedStates: [first.state, second.state],
+      recoveredQueuedFile: fileInflight3,
+    }
+
+    // Compare the entire final inventory, including files that arrived after
+    // the first successful match. Never rename or discard browser artifacts.
+    const keys = Object.keys(fixturesByKey)
+    assert.equal(finalCards.length, keys.length)
+    assert.ok(finalCards.every(c => c.taskId && c.transport === 'browser_streaming'))
+    for (const key of keys) assert.equal(fullGets(key).length, 1, `one initial media GET for ${key}`)
+    assert.equal(new Set(attachments).size, attachments.length, 'no duplicate browser handoff for a task')
+    const completed = finalCards.filter(c => c.state === 'completed')
+    assert.equal(completed.length, 7)
+    assert.ok(completed.every(c => attachments.includes(c.taskId)))
+    assert.equal(savedFiles.size, completed.length)
+    const names = await readdir(downloads)
+    assert.deepEqual(names.filter(n => !n.endsWith('.crdownload')).sort(), [...savedFiles.keys()].sort())
+    for (const [name, hash] of savedFiles) assert.equal(sha256(await readFile(path.join(downloads, name))), hash)
+    report.inventory = {
+      verifiedFiles: savedFiles.size,
+      partialFiles: names.filter(n => n.endsWith('.crdownload')).length,
+      initialRequests: keys.length,
+      browserHandoffs: attachments.length,
+    }
+
+    assert.deepEqual(await evalPage('window.trusted'), Array(keys.length).fill(true))
+    report.trustedGalleryClicks = keys.length
+    report.passed = true
+  } finally {
+    for (const item of activeSlowResponses) {
+      clearTimeout(item.timer)
+      try { item.res.destroy() } catch {}
+    }
+    await writeFile(path.join(runDir, 'continuity-results.json'), JSON.stringify(report, null, 2) + '\n')
+    if (pageTargetId) await send('Target.closeTarget', { targetId: pageTargetId }).catch(() => {})
+    browser.close()
+    cdnServer.closeAllConnections?.()
+    appServer.closeAllConnections?.()
+    cdnServer.close()
+    appServer.close()
+  }
+  console.log('Download continuity browser fixtures passed:', Object.keys(report.scenarios).length)
+}
+
 if (command === 'serve' || (command === 'serve-ui' && profile)) await serve()
-else if (command === 'check' && profile) await check()
+else if (command === 'check' && profile) {
+  await check()
+  if (!only) await checkContinuity()
+}
 else if (command === 'check-native' && profile) await checkNative()
+else if (command === 'check-continuity' && profile) await checkContinuity()
 else if (command === 'check-extension-e2e' && directory) {
   const { runExtensionE2E } = await import('./test-extension-e2e.mjs')
   await runExtensionE2E({
@@ -566,4 +1065,4 @@ else if (command === 'check-extension-e2e' && directory) {
     ...(profile ? { distDir: path.resolve(profile) } : {}),
     ...(only ? { extDir: path.resolve(only) } : {}),
   })
-} else throw new Error('Expected serve <run-dir>, check <run-dir> <browser-profile> [case], check-native <run-dir> <browser-profile> [dist-dir], or check-extension-e2e <run-dir> [dist-dir] [ext-dir]')
+} else throw new Error('Expected serve <run-dir>, check <run-dir> <browser-profile> [case], check-native <run-dir> <browser-profile> [dist-dir], check-continuity <run-dir> <browser-profile> [dist-dir], or check-extension-e2e <run-dir> [dist-dir] [ext-dir]')
