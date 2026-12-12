@@ -734,10 +734,12 @@ async function checkContinuity() {
   })
   const { send } = browser
   const report = { browser: await send('Browser.getVersion'), appOrigin, cdnOrigin, scenarios: {} }
+  let pageTargetId = null
 
   try {
     await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads })
     const { targetId } = await send('Target.createTarget', { url: appOrigin + '/' })
+    pageTargetId = targetId
     const { sessionId: page } = await send('Target.attachToTarget', { targetId, flatten: true })
     await send('ServiceWorker.enable', {}, page)
 
@@ -810,7 +812,7 @@ async function checkContinuity() {
     }
 
     const stopActiveDownloadWorker = async () => {
-      const activeVer = [...swVersions.values()].find(v => v.status === 'activated' && v.scriptURL.includes('/downloads/worker.js'))
+      const activeVer = [...swVersions.values()].find(v => v.status === 'activated' && v.scriptURL === appOrigin + '/downloads/worker.js')
       assert.ok(activeVer, 'activated download worker version must exist')
       await send('ServiceWorker.stopWorker', { versionId: activeVer.versionId }, page)
       await until(() => swVersions.get(activeVer.versionId)?.runningStatus === 'stopped', 'download SW stopped')
@@ -896,7 +898,7 @@ async function checkContinuity() {
       return c && c.state === 'cancelled' && c
     }, 'slow-cancel confirmed cancelled')
     const cancelledCard = (await readCards()).find(x => x.text.includes('Slow Cancel'))
-    assert.ok(!cancelledCard.text.includes('排队中'), `cancelled card must not show stale queued text: ${cancelledCard.text}`)
+    assert.ok(!/排队中|Queued/i.test(cancelledCard.text), `cancelled card must not show stale queued text: ${cancelledCard.text}`)
     await delay(1000)
     assert.equal((await readdir(downloads)).filter(n => !n.endsWith('.crdownload')).length, filesBeforeCancel, 'cancelled download must not produce a file')
     report.scenarios.slow_and_explicit_cancel = { passed: true, slowFile: fileSlow, cancelledCard }
@@ -946,6 +948,7 @@ async function checkContinuity() {
       try { item.res.destroy() } catch {}
     }
     await writeFile(path.join(runDir, 'continuity-results.json'), JSON.stringify(report, null, 2) + '\n')
+    if (pageTargetId) await send('Target.closeTarget', { targetId: pageTargetId }).catch(() => {})
     browser.close()
     cdnServer.closeAllConnections?.()
     appServer.closeAllConnections?.()
@@ -956,7 +959,15 @@ async function checkContinuity() {
 }
 
 if (command === 'serve' || (command === 'serve-ui' && profile)) await serve()
-else if (command === 'check' && profile) await check()
+else if (command === 'check' && profile) {
+  await check()
+  if (!only) {
+    const defaultDist = new URL('../frontend/dist/index.html', import.meta.url)
+    if (await readFile(defaultDist).then(() => true, () => false)) {
+      await checkContinuity()
+    }
+  }
+}
 else if (command === 'check-native' && profile) await checkNative()
 else if (command === 'check-continuity' && profile) await checkContinuity()
 else if (command === 'check-extension-e2e' && directory) {
