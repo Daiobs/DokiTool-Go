@@ -391,7 +391,37 @@ def parse_vod_media_playlist(text: str, base_url: str) -> ParsedMediaPlaylist:
     )
 
 
-def _write_fmp4_part(handle: Any, data: bytes, *, is_init: bool, last: bool) -> None:
+# Maps and media can both start with padding or auxiliary boxes. Use the
+# same evidence for either, even if a bad map looks like plain text.
+_FMP4_BOX_TYPES = frozenset({
+    b"ftyp", b"moov", b"styp", b"sidx", b"moof", b"mdat", b"prft", b"emsg",
+    b"free", b"skip", b"wide", b"uuid",
+})
+
+
+def _check_sidx_extent(data: bytes, start: int, end: int) -> None:
+    """Bounds-check an ISO BMFF SegmentIndexBox in a standalone media resource."""
+    if end - start < 12 or data[start] not in (0, 1):
+        raise HLSDownloadError("Invalid HLS fMP4 segment index")
+    # FullBox, reference_ID, timescale, earliest_presentation_time, first_offset.
+    width = 8 if data[start] == 1 else 4
+    offset_pos = start + 12 + width
+    entries = offset_pos + width + 4  # reserved and reference_count
+    if entries > end:
+        raise HLSDownloadError("Truncated HLS fMP4 segment index")
+    count = int.from_bytes(data[entries - 2:entries], "big")
+    if entries + count * 12 > end:
+        raise HLSDownloadError("Truncated HLS fMP4 segment references")
+    # first_offset is relative to the end of this index. Track indexes can
+    # cover the same bytes, so validate each independently, never sum tracks.
+    extent = end + int.from_bytes(data[offset_pos:offset_pos + width], "big")
+    for pos in range(entries, entries + count * 12, 12):
+        extent += int.from_bytes(data[pos:pos + 4], "big") & 0x7fffffff
+        if extent > len(data):
+            raise HLSDownloadError("Truncated HLS fMP4 indexed media")
+
+
+def _write_fmp4_part(handle: Any, data: bytes, *, segment: HLSSegment, last: bool) -> None:
     """Validate top-level box boundaries and preserve each fragment's original EOF."""
     pos = 0
     to_eof: int | None = None
@@ -413,7 +443,11 @@ def _write_fmp4_part(handle: Any, data: bytes, *, is_init: bool, last: bool) -> 
             size = remaining
         if not header <= size <= remaining:
             raise HLSDownloadError("Invalid or truncated HLS fMP4 box")
-        if kind == b"moov" and size > header:
+        # An init map or byte-range slice may include a file-wide index that
+        # legitimately references other ranges of that resource.
+        if kind == b"sidx" and not segment.is_init and segment.byte_range is None:
+            _check_sidx_extent(data, pos + header, pos + size)
+        elif kind == b"moov" and size > header:
             has_movie = True
         elif kind == b"moof":
             if needs_data or size == header:
@@ -423,9 +457,9 @@ def _write_fmp4_part(handle: Any, data: bytes, *, is_init: bool, last: bool) -> 
             needs_data = False
             has_fragment = True
         pos += size
-    if is_init and not has_movie:
+    if segment.is_init and not has_movie:
         raise HLSDownloadError("Missing HLS fMP4 movie initialization")
-    if not is_init and (needs_data or not has_fragment):
+    if not segment.is_init and (needs_data or not has_fragment):
         raise HLSDownloadError("Missing HLS fMP4 media data")
     if to_eof is None or last:
         handle.write(data)
@@ -755,15 +789,16 @@ def download_hls_to_staged_part(
                         next_idx += 1
                     try:
                         while pending_window:
+                            segment = all_segs[next_idx - len(pending_window)]
                             fut = pending_window.popleft()
                             seg_bytes = fut.result()
-                            is_init = playlist.init_segment is not None and total_written == 0
-                            if is_init:
-                                fmp4 = seg_bytes[4:8] == b"ftyp"
-                            elif playlist.init_segment is not None and len(head_sample) < 8 and seg_bytes[4:8] in (
-                                b"styp", b"sidx", b"moof",
+                            if segment.is_init:
+                                fmp4 = seg_bytes[4:8] in _FMP4_BOX_TYPES
+                            elif (
+                                playlist.init_segment is not None and not fmp4
+                                and seg_bytes[4:8] in _FMP4_BOX_TYPES
                             ):
-                                raise HLSDownloadError("Incomplete HLS fMP4 initialization header")
+                                raise HLSDownloadError("Missing valid HLS fMP4 initialization map")
                             total_written += len(seg_bytes)
                             if total_written > max_bytes:
                                 budget.cancel_event.set()
@@ -771,8 +806,7 @@ def download_hls_to_staged_part(
                             if len(head_sample) < 4096:
                                 head_sample += seg_bytes[: 4096 - len(head_sample)]
                             if fmp4:
-                                _write_fmp4_part(handle, seg_bytes, is_init=is_init,
-                                                 last=not pending_window and next_idx == len(all_segs))
+                                _write_fmp4_part(handle, seg_bytes, segment=segment, last=segment is all_segs[-1])
                             else:
                                 handle.write(seg_bytes)
                             if next_idx < len(all_segs) and not budget.cancel_event.is_set():

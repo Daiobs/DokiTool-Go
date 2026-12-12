@@ -168,6 +168,38 @@ class HLSCompletenessTests(unittest.TestCase):
         self.bodies["/init.mp4"] = init
         self.assertEqual(self.download().read_bytes(), init + moof + b"\x00\x00\x00\x09mdaty" + last)
 
+    def test_index_extents_are_relative_to_each_track_and_its_first_offset(self):
+        def index(version, first, sizes):
+            width = 8 if version else 4
+            payload = bytes([version]) + bytes(11 + width) + first.to_bytes(width, "big")
+            payload += len(sizes).to_bytes(4, "big")
+            payload += b"".join(size.to_bytes(4, "big") + bytes(8) for size in sizes)
+            return (8 + len(payload)).to_bytes(4, "big") + b"sidx" + payload
+
+        init = b"\x00\x00\x00\x0cftypisom\x00\x00\x00\x09moovx"
+        media = b"\x00\x00\x00\x09moofx\x00\x00\x00\x00mdaty"
+        other = index(1, 0, [len(media)])
+        self.bodies.update({"/init.mp4": init, "/a": media})
+        self.lengths["/b"] = None
+        for refs in ([9, 10], [19]):
+            self.bodies["/b"] = index(0, len(other), refs) + other + media
+            self.assert_rejected()
+        self.bodies["/b"] = index(0, len(other), [len(media)]) + other + media
+        self.assertTrue(self.download().read_bytes().endswith(self.bodies["/b"]))
+
+    def test_media_identifies_bad_map_but_transport_stream_map_still_works(self):
+        segment = b"\x00\x00\x00\x09moofx\x00\x00\x00\x09mdaty"
+        for prefix in (b"", b"\x00\x00\x00\x08free", b"\x00\x00\x00\x08skip"):
+            self.bodies.update({"/a": prefix + segment, "/b": prefix + segment})
+            for invalid in (b"not found", segment):
+                with self.subTest(prefix=prefix, map_size=len(invalid)):
+                    self.bodies["/init.mp4"] = invalid
+                    self.assert_rejected()
+                    self.assertIn("/init.mp4", self.hits)
+        packet = b"\x47" + bytes(187)
+        self.bodies.update({"/init.mp4": packet, "/a": packet, "/b": packet})
+        self.assertEqual(self.download().read_bytes(), packet * 3)
+
     def test_empty_route_falls_back_without_mixing_segments(self):
         self.routes.append("/alt.m3u8")
         self.bodies["/b"] = b""
@@ -198,6 +230,7 @@ class HLSCompletenessTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
     def test_real_fmp4_frames_short_clip_and_missing_middle(self):
+        complete = {}
         for frames in (1, 30):
             subprocess.run([
                 "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
@@ -216,9 +249,11 @@ class HLSCompletenessTests(unittest.TestCase):
                         "-of", "csv=p=0", str(path),
                     ], timeout=20)
                     self.assertEqual(int(actual), frames)
+                    complete[engine] = path.read_bytes()
                     path.unlink()
         middle = self.bodies["/av1.m4s"]
         self.assertGreater(len(middle), 127)
+        original = self.bodies.copy()
         self.lengths["/av1.m4s"] = None
         for data in (b"", middle[:127], middle[:-1], self.bodies["/init.mp4"]):
             self.bodies["/av1.m4s"] = data
@@ -226,3 +261,28 @@ class HLSCompletenessTests(unittest.TestCase):
                 with self.subTest(engine=engine, middle_size=len(data)):
                     self.assert_rejected(engine)
                     self.assertIn("/av1.m4s", self.hits)
+
+        offset = middle.index(b"mdat") - 4
+        self.assertIn(b"sidx", middle[:offset])
+        open_mdat = middle[:offset] + bytes(4) + middle[offset + 4:]
+        self.bodies["/av1.m4s"] = open_mdat
+        for engine in ("builtin", "ffmpeg"):
+            path = self.download(engine)
+            self.assertEqual(path.read_bytes(), complete[engine])
+            path.unlink()
+
+        for name, data in (("/av1.m4s", open_mdat[:offset + 9]),
+                           ("/init.mp4", b"not found"), ("/init.mp4", original["/av0.m4s"])):
+            self.bodies = {**original, name: data}
+            self.bodies.update({"/good" + k: v for k, v in original.items()})
+            self.lengths = {name: None}
+            for engine in ("builtin", "ffmpeg"):
+                with self.subTest(engine=engine, path=name, size=len(data)):
+                    self.routes = ["/main.m3u8"]
+                    self.assert_rejected(engine)
+                    self.assertIn(name, self.hits)
+                    self.routes.append("/good/main.m3u8")
+                    path = self.download(engine)
+                    self.assertIn("/good/main.m3u8", self.hits)
+                    self.assertEqual(path.read_bytes(), complete[engine])
+                    path.unlink()
