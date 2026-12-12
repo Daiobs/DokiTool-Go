@@ -16,11 +16,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -115,19 +117,16 @@ set -euo pipefail
 printf '%s\\n' "$*" >> "$MOCK_SYSTEMCTL_LOG"
 cmd="${1:-}"
 case "$cmd" in
-  ""|daemon-reload|stop|reset-failed|is-active)
+  ""|daemon-reload|reset-failed)
     exit 0
     ;;
-  start)
-    if [ -z "${MOCK_SYSTEMCTL_FAIL_START_SUBSTR:-}" ] && [ -z "${MOCK_SYSTEMCTL_START_LOG:-}" ]; then
-      exit 0
-    fi
+  is-active)
+    [ -s "$MOCK_RUNNING_PATH" ] || exit 3
+    exit 0
     ;;
-  show)
-    if [ "${2:-}" = "-p" ] && [ "${3:-}" = "MainPID" ]; then
-      echo "0"
-      exit 0
-    fi
+  stop)
+    rm -f "$MOCK_RUNNING_PATH"
+    exit 0
     ;;
 esac
 
@@ -180,6 +179,9 @@ if [ "$cmd" = "start" ]; then
   if [ -n "${MOCK_SYSTEMCTL_FAIL_START_SUBSTR:-}" ] && [[ "$exec_start" == *"$MOCK_SYSTEMCTL_FAIL_START_SUBSTR"* ]]; then
     exit 1
   fi
+  if [ ! -s "$MOCK_RUNNING_PATH" ]; then
+    printf '%s\\n' "${exec_start%% *}" > "$MOCK_RUNNING_PATH"
+  fi
   exit 0
 fi
 
@@ -195,7 +197,11 @@ if [ "$cmd" = "show" ]; then
     fi
   done
   if [ "$prop" = "MainPID" ]; then
-    echo "0"
+    if [ -s "$MOCK_RUNNING_PATH" ]; then echo 2000000001; else echo 0; fi
+    exit 0
+  fi
+  if [ "$prop" = "ActiveState" ]; then
+    if [ -s "$MOCK_RUNNING_PATH" ]; then echo active; else echo inactive; fi
     exit 0
   fi
   if [ "$prop" = "ExecStart" ]; then
@@ -212,6 +218,20 @@ if [ "$cmd" = "show" ]; then
   exit 0
 fi
 exit 0
+""",
+        )
+
+        # Keep the running executable independent of the drop-in on disk. No
+        # real process is addressed by the simulated system manager.
+        _write_exec(
+            bin_dir / "readlink",
+            """#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  /proc/2000000001/exe) cat "$MOCK_RUNNING_PATH"; exit;;
+  /proc/*) exit 1;;
+esac
+exec "$MOCK_READLINK" "$@"
 """,
         )
 
@@ -345,6 +365,7 @@ exit 22
         binary_name: str = "dokitool",
         fail_smoke: bool = False,
         extra_dropins: dict[str, str] | None = None,
+        extra_assets: dict[str, bytes] | None = None,
     ) -> dict[str, Path | dict[str, str]]:
         releases_root = tmp / "releases"
         dropin_dir = tmp / "systemd" / "dokitool-go.service.d"
@@ -397,6 +418,7 @@ exit 22
             {
                 "index.html": b'<script src="/assets/new-chunk.js"></script>',
                 "assets/new-chunk.js": b"console.log('new');",
+                **(extra_assets or {}),
             }
         )
         (artifacts_dir / "dokitool").write_bytes(new_bin_bytes)
@@ -438,7 +460,7 @@ exit 22
         systemctl_log = state_dir / "systemctl.log"
         shared_bin = self._shared_bin_dir
 
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("DOKITOOL_", "MOCK_"))}
         env["PATH"] = f"{bin_dir}:{shared_bin}:{env.get('PATH', '')}"
         env["DOKITOOL_RELEASE_CONF"] = str(conf_path)
         env["DOKITOOL_SYSTEMD_DROPIN_DIR"] = str(dropin_dir)
@@ -451,6 +473,11 @@ exit 22
         env["MOCK_ARTIFACTS_DIR"] = str(artifacts_dir)
         env["MOCK_DROPIN_DIR"] = str(dropin_dir)
         env["MOCK_SYSTEMCTL_LOG"] = str(systemctl_log)
+        running_path = state_dir / "running"
+        running_path.write_text(str(old_bin) + "\n", encoding="utf-8")
+        env["MOCK_RUNNING_PATH"] = str(running_path)
+        env["MOCK_READLINK"] = shutil.which("readlink") or "false"
+        env["TMPDIR"] = str(tmp)
         env["MOCK_FRONTEND_SYMLINK"] = str(frontend_symlink)
         env["MOCK_FAIL_SMOKE"] = "1" if fail_smoke else "0"
         env.pop("MOCK_SYSTEMCTL_FAIL_START_SUBSTR", None)
@@ -468,6 +495,14 @@ exit 22
     def test_deploy_semver_release_inherits_flags_and_rollback_by_tag(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
             sb = self._setup_sandbox(Path(raw_tmp), exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
+            # Expose the previous release only through a relative frontend
+            # link after the switch. Pruning must still protect it.
+            old_dir = sb["releases_root"] / OLD_SHA
+            (old_dir / ".method-b-release").write_text(OLD_SHA, encoding="utf-8")
+            (sb["dropin_dir"] / "a33-transport-exp.conf").rename(sb["dropin_dir"] / "zz-release-exec.conf")
+            sb["frontend_symlink"].unlink()
+            sb["frontend_symlink"].symlink_to(Path("releases") / OLD_SHA / "frontend/dist")
+            sb["env"]["DOKITOOL_KEEP_RELEASES"] = "1"
             proc = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
                 env=sb["env"],  # type: ignore[arg-type]
@@ -612,6 +647,12 @@ exit 22
                 exec_args_conf="inherit",
                 dropin_filename="zz-release-exec.conf",
                 fail_smoke=True,
+                extra_assets={
+                    "assets/lazy/download-12345678.js": b"export const loaded = true",
+                    "assets/lazy/download-12345678.js.br": b"compressed chunk",
+                    "assets/old-chunk.js": b"different",
+                    "assets/old-chunk.js.gz": b"for the different version",
+                },
             )
             proc = subprocess.run(
                 ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
@@ -626,6 +667,147 @@ exit 22
             self.assertEqual(sb["frontend_symlink"].resolve(), sb["old_fe"].resolve())  # type: ignore[union-attr]
             self.assertFalse((sb["dropin_dir"] / "zz-release-exec.conf").exists())  # type: ignore[operator]
             self.assertFalse((sb["releases_root"] / NEW_SHA).exists())  # type: ignore[operator]
+            self.assertEqual((sb["old_fe"] / "assets/new-chunk.js").read_bytes(), b"console.log('new');")
+            old_assets = sb["old_fe"] / "assets"
+            self.assertEqual((old_assets / "lazy/download-12345678.js").read_bytes(), b"export const loaded = true")
+            self.assertEqual((old_assets / "lazy/download-12345678.js.br").read_bytes(), b"compressed chunk")
+            self.assertEqual((old_assets / "old-chunk.js").read_bytes(), b"console.log('old');")
+            self.assertFalse((old_assets / "old-chunk.js.gz").exists())
+
+    def test_incomplete_asset_staging_can_retry_same_sha_without_following_links(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            sb = self._setup_sandbox(tmp)
+            old_assets = sb["old_fe"] / "assets"
+            dest = sb["releases_root"] / NEW_SHA
+            unsafe = old_assets / "unexpected.js"
+            unsafe.symlink_to(sb["old_fe"] / "index.html")
+            cmd = ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"]
+            env = sb["env"]
+            attempt = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+            self.assertNotEqual(attempt.returncode, 0)
+            self.assertIn(b"Unsafe frontend asset", attempt.stderr)
+            self.assertFalse(dest.exists())
+            self.assertFalse(list(sb["releases_root"].glob(".install.*")))
+            self.assertEqual(sb["frontend_symlink"].resolve(), sb["old_fe"].resolve())
+            self.assertNotIn("stop ", Path(env["MOCK_SYSTEMCTL_LOG"]).read_text())
+            unsafe.unlink()
+            retry = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertTrue((dest / "frontend/dist/index.html").is_file())
+            self.assertFalse((dest / "frontend/dist/assets/unexpected.js").exists())
+
+    def test_switch_failures_restore_runtime_dropin_and_relative_link(self) -> None:
+        for operation in ("deploy", "rollback"):
+            for fault, expected_rc in (("stop", 4), ("link", 7), ("interrupt", 143)):
+                with self.subTest(operation=operation, fault=fault), tempfile.TemporaryDirectory() as raw:
+                    tmp = Path(raw)
+                    sb = self._setup_sandbox(tmp)
+                    env = sb["env"]
+                    deploy = ["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"]
+                    if operation == "rollback":
+                        subprocess.run(deploy, env=env, capture_output=True, check=True, timeout=30)
+                    cmd = deploy if operation == "deploy" else ["bash", str(ROLLBACK_SCRIPT), OLD_SHA]
+                    dropin = sb["dropin_dir"] / "zz-release-exec.conf"
+                    if not dropin.exists():
+                        shutil.copyfile(sb["dropin_dir"] / "a33-transport-exp.conf", dropin)
+                    before = dropin.read_bytes()
+                    runtime = Path(env["MOCK_RUNNING_PATH"])
+                    previous = runtime.read_bytes()
+                    link = sb["frontend_symlink"]
+                    target = link.resolve(strict=True)
+                    relative = os.path.relpath(target, link.parent.resolve())
+                    link.unlink()
+                    link.symlink_to(relative)
+                    self.assertEqual(link.resolve(strict=True), target)
+                    hit = tmp / "hit"
+                    env.update(FAULT=fault, HIT=str(hit), REAL_SYSTEMCTL=env["DOKITOOL_SYSTEMCTL_BIN"])
+                    shim = tmp / "mockbin" / "systemctl"
+                    _write_exec(shim, """#!/usr/bin/env bash
+if [ "$FAULT" = stop ] && [ "$1" = stop ] && [ ! -f "$HIT" ]; then
+  : > "$HIT"
+  exit 4
+fi
+exec "$REAL_SYSTEMCTL" "$@"
+""")
+                    env["DOKITOOL_SYSTEMCTL_BIN"] = str(shim)
+                    _write_exec(tmp / "mockbin" / "ln", """#!/usr/bin/env bash
+if [ ! -f "$HIT" ]; then
+  : > "$HIT"
+  if [ "$FAULT" = link ]; then exit 7; fi
+  sleep 0.5
+fi
+exec /bin/ln "$@"
+""")
+                    with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                        if fault == "interrupt":
+                            deadline = time.monotonic() + 20
+                            while not hit.exists() and proc.poll() is None and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            if hit.exists():
+                                proc.send_signal(signal.SIGTERM)
+                        _, err = proc.communicate(timeout=30)
+                    self.assertTrue(hit.exists(), err)
+                    self.assertEqual(proc.returncode, expected_rc, err)
+                    self.assertEqual(runtime.read_bytes(), previous, err)
+                    self.assertEqual(dropin.read_bytes(), before)
+                    self.assertEqual(os.readlink(link), relative)
+                    self.assertFalse(list(tmp.glob("current-frontend.tmp.*")))
+                    self.assertFalse(list(tmp.glob("dokitool-*-stage.*")))
+                    self.assertEqual((sb["releases_root"] / NEW_SHA).exists(), operation == "rollback")
+
+    def test_deploy_recovery_distinguishes_absent_link_and_inactive_service(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            sb = self._setup_sandbox(Path(raw), fail_smoke=True)
+            env = sb["env"]
+            runtime = Path(env["MOCK_RUNNING_PATH"])
+            runtime.unlink()
+            link = sb["frontend_symlink"]
+            link.unlink()
+            failed = subprocess.run(["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                                    env=env, capture_output=True, timeout=30)
+            self.assertIn(b"post-switch smoke checks failed", failed.stderr)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse(os.path.lexists(link))
+            self.assertFalse(runtime.exists())
+            self.assertFalse((sb["dropin_dir"] / "zz-release-exec.conf").exists())
+            self.assertFalse((sb["releases_root"] / NEW_SHA).exists())
+
+    def test_recovery_preserves_evidence_on_failed_start_or_wrong_live_executable(self) -> None:
+        for fault in ("start", "wrong-exe"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as raw:
+                tmp = Path(raw)
+                sb = self._setup_sandbox(tmp, fail_smoke=True)
+                env = sb["env"]
+                dropin = sb["dropin_dir"] / "zz-release-exec.conf"
+                shutil.copyfile(sb["dropin_dir"] / "a33-transport-exp.conf", dropin)
+                before = dropin.read_bytes()
+                if fault == "start":
+                    env["MOCK_SYSTEMCTL_FAIL_START_SUBSTR"] = OLD_SHA
+                else:
+                    env.update(REAL_SYSTEMCTL=env["DOKITOOL_SYSTEMCTL_BIN"], OLD=OLD_SHA, NEW=NEW_SHA)
+                    shim = tmp / "mockbin" / "systemctl"
+                    _write_exec(shim, """#!/usr/bin/env bash
+set -eu
+"$REAL_SYSTEMCTL" "$@"
+if [ "$1" = start ]; then
+  path="$(cat "$MOCK_RUNNING_PATH")"
+  printf '%s\\n' "${path/$OLD/$NEW}" > "$MOCK_RUNNING_PATH"
+fi
+""")
+                    env["DOKITOOL_SYSTEMCTL_BIN"] = str(shim)
+                failed = subprocess.run(["bash", str(DEPLOY_SCRIPT), "--release", "v0.1.0"],
+                                        env=env, capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn("post-switch smoke checks failed", failed.stderr)
+                self.assertNotIn("Rollback to previous release completed", failed.stdout)
+                self.assertIn("manual inspection required", failed.stderr)
+                stage, = tmp.glob("dokitool-deploy-stage.*")
+                self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
+                self.assertIn(str(stage), failed.stderr)
+                self.assertEqual((stage / "prev-dropin.conf").read_bytes(), before)
+                self.assertTrue((sb["releases_root"] / NEW_SHA / "bin/dokitool").is_file())
+                self.assertFalse(Path(env["MOCK_RUNNING_PATH"]).exists())
 
     def test_rollback_auto_recovers_on_start_and_smoke_failure_preserving_target_dir(self) -> None:
         def _run_case1() -> dict[str, object]:
@@ -890,7 +1072,7 @@ exit 22
             systemctl_log = (tmp / "state" / "systemctl.log").read_text(encoding="utf-8")
             self.assertIn("reset-failed dokitool-go.service", systemctl_log)
 
-    def test_rollback_recovery_reports_partial_failure_even_when_service_remains_active(self) -> None:
+    def test_rollback_recovery_does_not_restart_behind_wrong_frontend(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
             tmp = Path(raw_tmp)
             sb = self._setup_sandbox(tmp, exec_args_conf="inherit", dropin_filename="zz-release-exec.conf")
@@ -903,8 +1085,8 @@ exit 22
             )
             self.assertEqual(deploy.returncode, 0, msg=deploy.stderr)
 
-            # Force post-rollback smoke check failure AND fail the second `ln` call (inside restore_previous_release)
-            # while mock `systemctl is-active` still returns 0. Recovery MUST NOT claim full restoration.
+            # Force a smoke failure and fail the second ln during recovery.
+            # Do not start the previous service with the wrong entrypoint.
             sb["env"]["MOCK_FAIL_SMOKE"] = "1"  # type: ignore[index]
             ln_counter = tmp / "state" / "ln.count"
             _write_exec(
@@ -936,6 +1118,9 @@ exec /bin/ln "$@"
             self.assertIn("partial failures", rb.stderr)
             self.assertIn("frontend-symlink-restore", rb.stderr)
             self.assertIn("manual inspection required", rb.stderr)
+            self.assertFalse(Path(sb["env"]["MOCK_RUNNING_PATH"]).exists())
+            self.assertTrue((sb["releases_root"] / NEW_SHA / "bin/dokitool").exists())
+            self.assertEqual(sb["frontend_symlink"].resolve(), sb["old_fe"].resolve())
 
     @unittest.skipUnless(shutil.which("ssh-keygen") is not None, "ssh-keygen binary required")
     def test_deploy_openssh_ed25519_auto_both_tamper_and_rollback_conf_parity(self) -> None:
@@ -2144,6 +2329,7 @@ exec "{sb3["env"]["DOKITOOL_CURL_BIN"]}" "$@"
             fe_link = Path(sb["frontend_symlink"])  # type: ignore[arg-type]
             fe_link.unlink()
             fe_link.symlink_to(new_fe)
+            Path(sb["env"]["MOCK_RUNNING_PATH"]).write_text(str(new_bin) + "\n", encoding="utf-8")
 
             # Configure host release.conf with EXPECTED_PLATFORMS=18 (post-v0.1.17 production config)
             conf_path = Path(sb["env"]["DOKITOOL_RELEASE_CONF"])  # type: ignore[index]
