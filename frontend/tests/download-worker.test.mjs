@@ -2422,68 +2422,39 @@ test('smallRouteFailover: pre-header blackhole (5s) and pre-commit trickle (1.5s
 });
 
 test('cancel and query arriving while START awaits IndexedDB serialize cleanly with zero media fetch', async t => {
-  let releaseGet;
-  const baseDb = fakeIndexedDB();
-  const delayedDb = {
-    open(name, version) {
-      const req = baseDb.open(name, version);
-      const origOnSuccess = req;
-      const wrapped = {};
-      Object.defineProperty(wrapped, 'onupgradeneeded', { set(fn) { req.onupgradeneeded = fn; } });
-      Object.defineProperty(wrapped, 'onerror', { set(fn) { req.onerror = fn; } });
-      Object.defineProperty(wrapped, 'onblocked', { set(fn) { req.onblocked = fn; } });
-      Object.defineProperty(wrapped, 'onsuccess', {
-        set(fn) {
-          req.onsuccess = () => {
-            const db = req.result;
-            const origTx = db.transaction.bind(db);
-            db.transaction = (storeName, mode) => {
-              const tx = origTx(storeName, mode);
-              const origOs = tx.objectStore.bind(tx);
-              tx.objectStore = (sName) => {
-                const os = origOs(sName);
-                const origGet = os.get.bind(os);
-                os.get = (key) => {
-                  const getReq = origGet(key);
-                  if (mode === 'readonly' && !releaseGet) {
-                    const proxyReq = { result: undefined, onsuccess: null };
-                    releaseGet = () => { proxyReq.result = getReq.result; proxyReq.onsuccess?.(); };
-                    return proxyReq;
-                  }
-                  return getReq;
-                };
-                return os;
-              };
-              return tx;
-            };
-            wrapped.result = db;
-            fn();
-          };
-        },
-      });
-      void origOnSuccess;
-      return wrapped;
+  let releaseRead, reads = 0, fetches = 0;
+  const db = fakeIndexedDB({
+    beforeReadonlyComplete(complete) {
+      if (++reads === 1) releaseRead = complete;
+      else complete();
     },
-  };
-
-  let fetches = 0;
-  const h = harness(async () => { fetches++; return media(); }, delayedDb);
+  });
+  const h = harness(async () => { fetches++; return media(); }, db);
   t.after(() => h.close());
 
-  const startPromise = h.admit(1);
-  await new Promise(r => setImmediate(r));
-  assert.ok(releaseGet, 'start should be suspended awaiting store.get');
-
-  // Cancel arrives while start is still awaiting IndexedDB!
-  const cancelPromise = h.cancel(1);
-  const queryPromise = h.query(1);
-  await new Promise(r => setImmediate(r));
-
-  releaseGet();
-  const [startReply, cancelReply, queryReply] = await Promise.all([startPromise, cancelPromise, queryPromise]);
+  // The store resolves on transaction completion, not request.onsuccess.
+  const replies = [];
+  const track = (name, promise) => promise.then(reply => { replies.push(name); return reply; });
+  const start = track('start', h.admit(1));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof releaseRead, 'function');
+  const cancel = track('cancel', h.cancel(1));
+  const query = track('query', h.query(1));
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(h.clientLookups.length, 3, 'all three messages reached the Worker');
+    assert.deepEqual([...replies], [], 'no reply before the initial transaction completes');
+    assert.equal(reads, 1);
+    assert.equal(db.writes, 0);
+  } finally {
+    releaseRead();
+  }
+  const [startReply, cancelReply, queryReply] = await Promise.all([start, cancel, query]);
   assert.equal(startReply.error, undefined);
-  assert.equal(cancelReply.error, undefined, 'cancel must not fail with task-not-found during START IDB read');
+  assert.equal(cancelReply.error, undefined);
   assert.equal(cancelReply.snapshot?.status, 'cancelled');
   assert.equal(queryReply?.status, 'cancelled');
+  assert.equal(db.records.get(id(1)).snapshot.status, 'cancelled');
+  assert.equal((await h.download(1)).status, 404);
   assert.equal(fetches, 0, 'cancelled task must never fetch media');
 });

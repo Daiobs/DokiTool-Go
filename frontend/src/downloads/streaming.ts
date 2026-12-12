@@ -5,14 +5,15 @@ import { existingWorker, PROTOCOL, rpc, syncSessionInstance, WorkerRequestError,
 const STORAGE_KEY = "dokitool-downloads-v1";
 const RECOVERY_MS = 60_000;
 type SavedSnapshot = Omit<DownloadSnapshot, "url">;
-interface TaskKey { id: string; token: string; filename: string; savedAt: number; workerInstance?: string; cancelRequested?: boolean; recoveryDeadline?: number; ownerGone?: boolean; last?: SavedSnapshot; result?: SavedSnapshot }
+interface TaskKey { id: string; token: string; filename: string; savedAt: number; workerInstance?: string; pendingStart?: true; cancelRequested?: boolean; recoveryDeadline?: number; ownerGone?: boolean; last?: SavedSnapshot; result?: SavedSnapshot }
 interface TaskRecord {
   key: TaskKey;
   snapshot: DownloadSnapshot;
   owner?: WorkerSession;
   confirmed: boolean;
-  /** True only for a freshly started task before the active execution instance confirms ownership. */
-  awaitingStart: boolean;
+  /** A restored ping hint needs an authenticated reply before accepting pushes. */
+  awaitingStart: "local" | "restored" | false;
+  pendingTerminal?: DownloadSnapshot;
   uncertain: boolean;
   checkedExpiredResult?: boolean;
   cancelRequested: boolean;
@@ -46,11 +47,11 @@ function retained(records: TaskKey[]): TaskKey[] {
 }
 
 function saveTasks(): void {
-  const records = [...tasks.values()].map(({ key, snapshot, confirmed, cancelRequested }) => {
+  const records = [...tasks.values()].map(({ key, snapshot, confirmed, awaitingStart, cancelRequested }) => {
     const { url: _url, ...last } = snapshot;
     const workerInstance = snapshot.workerInstance || key.workerInstance;
     return { id: key.id, token: key.token, filename: snapshot.filename, savedAt: key.savedAt,
-      ...(workerInstance ? { workerInstance } : {}),
+      ...(workerInstance ? { workerInstance } : {}), ...(awaitingStart ? { pendingStart: true as const } : {}),
       ...(key.recoveryDeadline ? { recoveryDeadline: key.recoveryDeadline } : {}), ...(key.ownerGone ? { ownerGone: true } : {}), ...(cancelRequested ? { cancelRequested: true } : {}),
       ...(confirmed ? (terminal(snapshot) ? { result: last } : { last }) : {}) };
   });
@@ -66,7 +67,7 @@ function record(key: TaskKey): TaskRecord {
     delete key.result;
     key.last = saved;
   }
-  return { key, confirmed: !!saved, awaitingStart: false, uncertain: !!key.recoveryDeadline, cancelRequested: key.cancelRequested === true, observers: new Set(), snapshot: saved ? { ...saved, ...(key.workerInstance && !saved.workerInstance ? { workerInstance: key.workerInstance } : {}), url: "" } : {
+  return { key, confirmed: !!saved, awaitingStart: !saved && key.pendingStart ? "restored" : false, uncertain: !!key.recoveryDeadline, cancelRequested: key.cancelRequested === true, observers: new Set(), snapshot: saved ? { ...saved, ...(key.workerInstance && !saved.workerInstance ? { workerInstance: key.workerInstance } : {}), url: "" } : {
     id: key.id, transport: "browser_streaming", status: "queued", filename: key.filename,
     ...(key.workerInstance ? { workerInstance: key.workerInstance } : {}),
     url: "", loaded: 0, total: 0, speed: 0, elapsed: 0, averageSpeed: 0,
@@ -95,13 +96,12 @@ function unknown(task: TaskRecord): void {
 
 function ownerGone(task: TaskRecord): void {
   task.key.ownerGone = true;
-  task.awaitingStart = false;
   releaseBridge(task.key.id);
   unknown(task);
 }
 
 function deliver(task: TaskRecord, url: string): void {
-  if (task.frame || task.cancelRequested || terminal(task.snapshot)) return;
+  if (task.frame || task.cancelRequested || task.key.ownerGone || expired(task) || terminal(task.snapshot)) return;
   const expected = `/downloads/file/${task.key.id}/${task.key.token}`;
   if (url !== expected) throw new Error("下载服务返回了无效交付地址");
   const frame = document.createElement("iframe");
@@ -111,21 +111,21 @@ function deliver(task: TaskRecord, url: string): void {
 }
 
 /** One reducer handles push, query and START replies. Terminal outcomes are absorbing. */
-function accept(task: TaskRecord, snapshot: DownloadSnapshot): void {
+function accept(task: TaskRecord, snapshot: DownloadSnapshot, fromQuery = false): void {
   if (tasks.get(task.key.id) !== task || terminal(task.snapshot)) return;
-  // An expired page-restoration check reads results only. Query may subscribe
-  // this page to progress; those pushes must not reopen automatic observation.
-  if (task.checkedExpiredResult && expired(task) && !terminal(snapshot)) return;
+  // An authenticated lookup may still establish the revision floor for a
+  // late result. It cannot reopen automatic delivery after the slot expires.
+  const resultOnly = expired(task) || task.key.ownerGone;
+  if (resultOnly && !fromQuery && !terminal(snapshot)) return;
   const previous = task.snapshot;
   const wasConfirmed = task.confirmed;
   const recovering = task.uncertain || !!task.key.recoveryDeadline;
   if (snapshot.id !== task.key.id) return;
-  // Before the first authoritative snapshot for a newly started task arrives,
-  // `previous.workerInstance` is only the pre-START ping hint. If the same
-  // ServiceWorker version restarted in the tiny window between ping and START,
-  // bind the execution instance that actually accepted this task's (id, token).
-  // Once bound (or restored from storage, or marked ownerGone), ownership is immutable.
-  const canBindInstance = task.awaitingStart && !task.key.ownerGone;
+  // A ping may precede a same-version restart. Only the first snapshot can
+  // replace that hint. Older records without the marker stay pinned for live
+  // delivery, but a token-matched durable result can still close an unknown task.
+  const canBindInstance = !wasConfirmed && (task.awaitingStart || terminal(snapshot));
+  if (previous.workerInstance && !snapshot.workerInstance) return;
   if (!canBindInstance && previous.workerInstance && snapshot.workerInstance !== previous.workerInstance) return;
   if (!canBindInstance && snapshot.workerInstance === previous.workerInstance && snapshot.revision !== undefined && previous.revision !== undefined) {
     if (snapshot.revision < previous.revision) return;
@@ -134,15 +134,26 @@ function accept(task: TaskRecord, snapshot: DownloadSnapshot): void {
     const phase = { queued: 0, preparing: 1, downloading: 2 };
     if (snapshot.loaded < previous.loaded || (phase[snapshot.status as keyof typeof phase] ?? 0) < (phase[previous.status as keyof typeof phase] ?? 0)) return;
   }
+  const pushedResult = task.pendingTerminal;
+  delete task.pendingTerminal;
+  if (!terminal(snapshot) && pushedResult?.workerInstance && pushedResult.workerInstance === snapshot.workerInstance
+      && pushedResult.revision !== undefined && snapshot.revision !== undefined && pushedResult.revision > snapshot.revision) {
+    snapshot = pushedResult;
+  }
   if (snapshot.workerInstance) {
     task.key.workerInstance = snapshot.workerInstance;
-    if (task.owner && snapshot.workerInstance !== previous.workerInstance) {
+    if (task.owner && !resultOnly && !terminal(snapshot) && snapshot.workerInstance !== previous.workerInstance) {
       syncSessionInstance(task.owner.worker, snapshot.workerInstance);
     }
   }
   task.snapshot = { ...snapshot, workerBuild: snapshot.workerBuild || task.owner?.build || "legacy" };
   task.awaitingStart = false;
   task.confirmed = true;
+  if (resultOnly && !terminal(snapshot)) {
+    task.snapshot = { ...previous, revision: snapshot.revision, workerInstance: snapshot.workerInstance };
+    saveTasks();
+    return;
+  }
   task.uncertain = false;
   delete task.key.recoveryDeadline;
   delete task.key.ownerGone;
@@ -155,7 +166,9 @@ function accept(task: TaskRecord, snapshot: DownloadSnapshot): void {
       setTimeout(() => frame.remove(), 4000);
     }
     saveTasks();
-    if (!pending().length) { clearInterval(pollTimer); pollTimer = undefined; }
+    // A sibling can expire between ticks. Let the final tick notify its
+    // observers before stopping, even if no further queries are due.
+    if ([...tasks.values()].every(item => terminal(item.snapshot))) { clearInterval(pollTimer); pollTimer = undefined; }
   } else {
     if (!wasConfirmed || recovering || Date.now() - savedProgressAt >= 5000) { savedProgressAt = Date.now(); saveTasks(); }
     if (task.owner?.admission && snapshot.delivery === "ready") deliver(task, `/downloads/file/${task.key.id}/${task.key.token}`);
@@ -178,7 +191,7 @@ async function ownerFor(task: TaskRecord): Promise<WorkerSession | null> {
     // changing in the verified active-worker handshake, never through a query miss.
     const legacyBuildChanged = !workerInstance && workerBuild && workerBuild !== "legacy"
       && owner.build !== "legacy" && workerBuild !== owner.build;
-    if (instanceChanged || legacyBuildChanged) ownerGone(task);
+    if ((!task.awaitingStart && instanceChanged) || legacyBuildChanged) ownerGone(task);
   }
   return owner;
 }
@@ -201,9 +214,15 @@ async function observe(current: TaskRecord[], resultOnly = false): Promise<void>
       const cancellations: Promise<void>[] = [];
       for (const task of group) {
         const snapshot = found.get(task.key.id);
-        if (snapshot) accept(task, snapshot);
+        // A live snapshot belongs to the responding execution. A durable
+        // terminal may have been written by a previous execution.
+        if (snapshot && !terminal(snapshot) && reply.workerInstance && snapshot.workerInstance !== reply.workerInstance) unknown(task);
+        else if (snapshot) accept(task, snapshot, true);
         else if (reply.unavailable?.find(item => item.id === task.key.id)?.ownerGone) ownerGone(task);
         else unknown(task);
+        // The deadline may have elapsed while the RPC was in flight. The
+        // restore caller consumes observer events, not the returned array.
+        if (!resultOnly && expired(task)) emit(task);
         if (!resultOnly && task.cancelRequested && !terminal(task.snapshot) && !task.uncertain) cancellations.push(cancel(task).catch(() => {}));
       }
       await Promise.all(cancellations);
@@ -234,6 +253,12 @@ function listen(): void {
     const task = tasks.get(data.snapshot?.id);
     if (!task?.owner || source !== task.owner.worker) return;
     if (task.owner.build !== "legacy" && data.snapshot.workerBuild && data.snapshot.workerBuild !== task.owner.build) return;
+    if (!task.confirmed && task.awaitingStart !== "local") {
+      // QUERY subscribes before replying. A newer terminal on the push
+      // channel can arrive first, but only the authenticated reply may bind it.
+      if (terminal(data.snapshot)) task.pendingTerminal = data.snapshot;
+      return;
+    }
     accept(task, data.snapshot);
   });
 }
@@ -294,7 +319,7 @@ export async function downloadStreaming(request: DownloadRequest, signal: AbortS
   listen();
   const task = record({ id: request.id, token: crypto.randomUUID().replaceAll("-", ""), filename: request.filename, savedAt: Date.now() });
   task.owner = owner;
-  task.awaitingStart = true;
+  task.awaitingStart = "local";
   if (owner.instance) task.key.workerInstance = owner.instance;
   task.snapshot = { ...task.snapshot, url: request.url, workerBuild: owner.build,
     ...(owner.instance ? { workerInstance: owner.instance } : {}),
@@ -364,8 +389,10 @@ export async function reconnectStreaming(onUpdate: DownloadObserver): Promise<Do
   // arrived after the old window. Keep its deadline and do not restart polling.
   const expiredResults = restored.filter(task => !terminal(task.snapshot) && expired(task) && !task.checkedExpiredResult);
   for (const task of expiredResults) task.checkedExpiredResult = true;
+  const active = restored.filter(task => !terminal(task.snapshot) && !expired(task));
   await observe(expiredResults, true);
-  await observe(restored.filter(task => !terminal(task.snapshot) && !expired(task)));
+  // observe() emits expiry if a task crossed its deadline during the first RPC.
+  await observe(active.filter(task => !terminal(task.snapshot)));
   watch();
   return restored.map(visible);
 }

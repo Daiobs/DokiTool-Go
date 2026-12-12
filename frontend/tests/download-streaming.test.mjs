@@ -1777,3 +1777,204 @@ test('cancelStreaming fails closed when cancel reply is unconfirmed or from wron
   assert.equal(cancelled?.statusText, '已取消');
   assert.equal(cancelled?.statusMessage, null);
 });
+
+const storageKey = 'dokitool-downloads-v1';
+
+// Capture what the first page really persists after sending START but before
+// any ACK or push. Restore global descriptors before loading the next page.
+async function beforeStartReply() {
+  const cleanup = [];
+  const page = await harness({ after: fn => cleanup.push(fn) }, message =>
+    message.action === 'ping' ? { ...admissionPing, workerInstance: 'A' } : undefined);
+  try {
+    const task = page.api.downloadStreaming(request, new AbortController().signal, () => {});
+    await flush();
+    const saved = page.storage.get(storageKey);
+    const [key] = JSON.parse(saved);
+    const starts = page.messages.filter(message => message.action === 'start');
+    assert.equal(starts.length, 1);
+    assert.equal(key.token, starts[0].token);
+    assert.equal(key.workerInstance, 'A');
+    assert.equal(key.last ?? key.result, undefined);
+    assert.equal(saved.includes(request.url), false);
+    page.tick(8000);
+    await assert.rejects(task, { name: 'StreamingStateUnknownError' });
+    assert.equal(page.attachments.length, 0);
+    return saved;
+  } finally {
+    for (const restore of cleanup.reverse()) restore();
+  }
+}
+
+for (const delivery of ['ready', 'claimed']) {
+  test('refresh before START confirmation binds only the queried owner once for ' + delivery, async t => {
+    const saved = await beforeStartReply();
+    let query;
+    const h = await harness(t, (message, port) => {
+      if (message.action === 'ping') return { ...admissionPing, workerInstance: 'B' };
+      if (message.action === 'query') query = port;
+    });
+    h.storage.set(storageKey, saved);
+    const observed = [];
+    const restoring = h.api.reconnectStreaming(snapshot => observed.push(snapshot));
+    await flush();
+    assert.equal(h.messages.find(m => m.action === 'query').tasks[0].token, JSON.parse(saved)[0].token);
+    h.update(admittedState('ready', 99, { workerInstance: 'A' }));
+    assert.equal(h.attachments.length, 0, 'push before authenticated lookup cannot bind a restored task');
+    const snapshot = admittedState(delivery, 4, { workerInstance: 'B' });
+    query.postMessage({ workerInstance: 'B', snapshots: [snapshot] });
+    const [restored] = await restoring;
+    assert.equal(restored.workerInstance, 'B');
+    assert.equal(restored.observation, undefined);
+    assert.equal(JSON.parse(h.storage.get(storageKey))[0].last.workerInstance, 'B');
+    h.update(snapshot);
+    h.update(admittedState('claimed', 100, { status: 'completed', workerInstance: 'A' }));
+    h.update(admittedState('claimed', 3, { status: 'failed', workerInstance: 'B' }));
+    assert.equal(observed.at(-1).delivery, delivery);
+    assert.equal(observed.at(-1).revision, 4);
+    assert.equal(h.attachments.length, delivery === 'ready' ? 1 : 0);
+    h.update(admittedState('claimed', 5, { status: 'completed', workerInstance: 'B' }));
+    h.update(admittedState('ready', 6, { workerInstance: 'B' }));
+    assert.equal(observed.at(-1).status, 'completed');
+    assert.equal(h.attachments.length, delivery === 'ready' ? 1 : 0);
+    assert.equal(h.messages.some(m => m.action === 'start'), false);
+  });
+}
+
+test('unconfirmed refresh accepts a durable terminal from the accepting instance after expiry', async t => {
+  const [key] = JSON.parse(await beforeStartReply());
+  let result;
+  const h = await harness(t, message => message.action === 'ping'
+    ? { ...admissionPing, workerInstance: 'C' }
+    : { workerInstance: 'C', snapshots: result ? [result] : [] });
+  h.storage.set(storageKey, JSON.stringify([{ ...key, recoveryDeadline: Date.now() - 1, ownerGone: true }]));
+  result = admittedState('claimed', 6, { workerInstance: 'B', status: 'completed' });
+  const [snapshot] = await h.api.reconnectStreaming(() => {});
+  assert.equal(snapshot.status, 'completed');
+  assert.equal(snapshot.workerInstance, 'B');
+  assert.equal(JSON.parse(h.storage.get(storageKey))[0].result.status, 'completed');
+  assert.deepEqual(h.messages.map(m => m.action), ['ping', 'query']);
+  assert.equal(h.attachments.length, 0);
+});
+
+for (const reason of ['ownerGone', 'expired']) {
+  test('late ready after ' + reason + ' cannot reclaim a released slot or reopen observation', async t => {
+    const h = await harness(t, message => message.action === 'ping'
+      ? { ...admissionPing, workerInstance: 'A' }
+      : { snapshots: [], unavailable: [{ id: request.id, ownerGone: reason === 'ownerGone' }] });
+    const { url, ...last } = admittedState('waiting', 1, { workerInstance: 'A' });
+    h.storage.set(storageKey, JSON.stringify([{ id: request.id, token: 'a'.repeat(32), filename: request.filename,
+      workerInstance: 'A', savedAt: Date.now(), last }]));
+    const observed = [];
+    const [unknown] = await h.api.reconnectStreaming(snapshot => observed.push(snapshot));
+    assert.equal(unknown.observation, 'unknown');
+    if (reason === 'expired') h.advance(61_000);
+    h.update(admittedState('ready', 2, { workerInstance: 'A' }));
+    assert.equal(h.attachments.length, 0);
+    assert.equal(JSON.parse(h.storage.get(storageKey))[0].recoveryDeadline, unknown.recoveryDeadline);
+    h.update(admittedState('claimed', 3, { workerInstance: 'A', status: 'completed' }));
+    assert.equal(observed.at(-1).status, 'completed');
+    assert.equal(h.messages.some(m => m.action === 'start'), false);
+  });
+}
+
+for (const checkpoint of ['pending', 'confirmed']) {
+  test('refresh crossing the recovery deadline keeps a visible card and accepts only a later owner terminal: ' + checkpoint, async t => {
+    const [key] = JSON.parse(await beforeStartReply());
+    const { url, ...last } = admittedState('waiting', 2, { workerInstance: 'A' });
+    let query;
+    const h = await harness(t, (message, port) => {
+      if (message.action === 'ping') return { ...admissionPing, workerInstance: 'A' };
+      if (message.action === 'query') query = port;
+    });
+    const deadline = Date.now() + 50;
+    h.storage.set(storageKey, JSON.stringify([{ ...key, recoveryDeadline: deadline,
+      ...(checkpoint === 'confirmed' ? { pendingStart: undefined, last } : {}) }]));
+    const observed = [];
+    const restoring = h.api.reconnectStreaming(snapshot => observed.push(snapshot));
+    await flush();
+    h.advance(60);
+    query.postMessage({ workerInstance: 'A', snapshots: [admittedState('ready', 3, { workerInstance: 'A' })] });
+    await restoring;
+    assert.equal(observed.at(-1)?.recoveryExpired, true, 'restoreDownloads only consumes the observer');
+    assert.equal(observed.at(-1).recoveryDeadline, deadline);
+    assert.equal(h.attachments.length, 0);
+    assert.equal([...h.timers.values()].some(timer => timer.delay === 5000), false);
+    h.update(admittedState('claimed', 4, { workerInstance: 'B', status: 'completed' }));
+    h.update(admittedState('claimed', 1, { workerInstance: 'A', status: 'completed' }));
+    assert.equal(observed.at(-1).observation, 'unknown');
+    h.update(admittedState('claimed', 4, { workerInstance: 'A', status: 'failed' }));
+    assert.equal(observed.at(-1).status, 'failed');
+    assert.equal(h.attachments.length, 0);
+    assert.deepEqual(h.messages.map(m => m.action), ['ping', 'query']);
+  });
+}
+
+for (const expired of [false, true]) {
+  test('a subscribed terminal overtaking the restoration reply wins before ready delivery, expired=' + expired, async t => {
+    const [key] = JSON.parse(await beforeStartReply());
+    let query;
+    const h = await harness(t, (message, port) => {
+      if (message.action === 'ping') return { ...admissionPing, workerInstance: 'B' };
+      if (message.action === 'query') query = port;
+    });
+    h.storage.set(storageKey, JSON.stringify([{ ...key, ...(expired ? { recoveryDeadline: Date.now() - 1 } : {}) }]));
+    const observed = [];
+    const restoring = h.api.reconnectStreaming(snapshot => observed.push(snapshot));
+    await flush();
+    h.update(admittedState('claimed', 5, { workerInstance: 'B', status: 'failed' }));
+    assert.notEqual(observed.at(-1)?.status, 'failed', 'a push cannot establish ownership');
+    query.postMessage({ workerInstance: 'B', snapshots: [admittedState('ready', 4, { workerInstance: 'B' })] });
+    const [snapshot] = await restoring;
+    assert.equal(snapshot.status, 'failed');
+    assert.equal(h.attachments.length, 0);
+    assert.equal(h.messages.some(m => m.action === 'start'), false);
+  });
+}
+
+test('a second saved task expiring during the first result lookup still notifies the UI', async t => {
+  let query;
+  const h = await harness(t, (message, port) => {
+    if (message.action === 'ping') return admissionPing;
+    if (message.action === 'query') query = port;
+  });
+  const ids = [request.id, 'task0000000000002'];
+  h.storage.set(storageKey, JSON.stringify(ids.map((id, i) => ({
+    id, token: String(i).repeat(32), filename: request.filename, savedAt: Date.now(),
+    recoveryDeadline: Date.now() + (i ? 50 : -1),
+  }))));
+  const observed = new Set();
+  const restoring = h.api.reconnectStreaming(snapshot => {
+    if (snapshot.recoveryExpired) observed.add(snapshot.id);
+  });
+  await flush();
+  h.advance(60);
+  query.postMessage({ snapshots: [] });
+  await restoring;
+  assert.deepEqual([...observed], ids);
+  assert.deepEqual(h.messages.map(m => m.action), ['ping', 'query']);
+  assert.equal(h.attachments.length, 0);
+});
+
+test('a sibling completion cannot strand a task expiring just before the poll tick', async t => {
+  const second = { ...request, id: 'task0000000000002' };
+  const h = await harness(t, message => {
+    if (message.action === 'ping') return admissionPing;
+    if (message.action === 'start') return { snapshot: admittedState('waiting', 1, { id: message.request.id }) };
+    if (message.action === 'query') return { snapshots: [] };
+  });
+  const observed = [];
+  const firstTask = h.api.downloadStreaming(request, new AbortController().signal, value => observed.push(value));
+  const rejected = assert.rejects(firstTask, { name: 'StreamingStateUnknownError' });
+  const other = h.api.downloadStreaming(second, new AbortController().signal, () => {});
+  await flush();
+  await h.poll();
+  h.update(admittedState('claimed', 2, { id: second.id }));
+  h.advance(60_001);
+  h.update(admittedState('claimed', 3, { id: second.id, status: 'completed' }));
+  await other;
+  h.tick(5000);
+  assert.equal(observed.at(-1).recoveryExpired, true);
+  await rejected;
+  assert.equal(h.attachments.length, 0);
+});
